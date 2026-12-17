@@ -1,37 +1,53 @@
 from contextlib import asynccontextmanager
-import asyncio, os, hmac, secrets, threading
+import asyncio, os, threading, logging
 from pathlib import Path
-from fastapi import FastAPI, Header, HTTPException, Depends
+from fastapi import FastAPI, Header, HTTPException, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, StrictInt, Field
 from .service import Service, Gate
 from .providers import ProviderError
+from .security import Sessions
+from .core import iso
 
 svc=None
 auth=None
 research_lock=threading.Lock()
-def cfg():
-    token=os.getenv("ADMIN_TOKEN","")
-    if len(token)<32: raise RuntimeError("Set ADMIN_TOKEN to a random secret of at least 32 characters")
-    return token
+log=logging.getLogger("agentiqt")
+async def supervised_loop(service,name,work,interval):
+    while True:
+        try:
+            await asyncio.to_thread(work)
+        except Gate as e:
+            # Expected busy scan/recovery state must not kill the scheduler.
+            log.info("%s temporarily blocked: %s",name,e)
+        except Exception:
+            log.exception("%s cycle failed",name)
+            try:await asyncio.to_thread(service.event,"loop_failure",name)
+            except Exception:log.exception("could not persist loop failure")
+        finally:
+            try:await asyncio.to_thread(service.set,name+"_heartbeat",iso())
+            except Exception:log.exception("could not persist heartbeat")
+        await asyncio.sleep(interval)
 @asynccontextmanager
 async def lifespan(app):
     global svc,auth
-    auth=cfg();svc=Service()
+    auth=Sessions();svc=Service()
     interval=max(60,int(os.getenv("SCAN_INTERVAL_SECONDS","90")))
-    async def poll():
-        while True:
-            await asyncio.to_thread(svc.scan)
-            await asyncio.sleep(interval)
-    task=asyncio.create_task(poll()) if os.getenv("SCAN_ENABLED","true").lower()=="true" else None
-    async def auto_loop():
-        while True:
-            await asyncio.to_thread(svc.auto_tick)
-            await asyncio.sleep(15)
-    auto=asyncio.create_task(auto_loop()) if svc.auto_enabled() else None
-    yield
-    if task:task.cancel()
-    if auto:auto.cancel()
+    tasks=[]
+    if os.getenv("SCAN_ENABLED","true").lower()=="true":
+        tasks.append(asyncio.create_task(supervised_loop(svc,"scan",svc.scan,interval)))
+    if svc.auto_enabled():
+        tasks.append(asyncio.create_task(supervised_loop(svc,"auto",svc.auto_tick,15)))
+    if os.getenv("ADVISORY_SCAN_ENABLED","false").lower()=="true":
+        def run_advisory():
+            if not advisory_lock.acquire(False):return
+            try:svc.scan_advisory();svc.deliver_advisories()
+            finally:advisory_lock.release()
+        tasks.append(asyncio.create_task(supervised_loop(svc,"advisory",run_advisory,300)))
+    try:yield
+    finally:
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
 app=FastAPI(title="AgentIQT",docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 @app.middleware("http")
 async def headers(req,call_next):
@@ -40,16 +56,19 @@ async def headers(req,call_next):
         "X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}.items():res.headers[k]=v
     return res
 def authorized(authorization:str=Header(default="")):
-    if not auth or not hmac.compare_digest(authorization.encode(),("Bearer "+auth).encode()):raise HTTPException(401,"Authentication required")
+    if not auth:raise HTTPException(401,"Authentication required")
+    return auth.authorize(authorization)
 class Login(BaseModel):
-    username:str
-    password:str
+    username:str=Field(min_length=1,max_length=254)
+    password:str=Field(min_length=1,max_length=512)
 @app.post("/api/login")
-def login(creds:Login):
-    u=os.getenv("ADMIN_USERNAME","admin@agentiqt.com")
-    p=os.getenv("ADMIN_PASSWORD","")
-    if not p or creds.username!=u or creds.password!=p:raise HTTPException(401,"Invalid credentials")
-    return {"ok":True,"token":auth}
+def login(creds:Login,request:Request):
+    client=request.client.host if request.client else "unknown"
+    return auth.login(client,creds.username,creds.password)
+@app.post("/api/logout")
+def logout(token:str=Depends(authorized)):
+    auth.revoke(token)
+    return {"ok":True}
 @app.exception_handler(Gate)
 async def gate_error(req,e):return JSONResponse({"detail":str(e)},status_code=409)
 @app.exception_handler(ProviderError)
@@ -62,7 +81,9 @@ def js():return FileResponse(BASE/"app.js",media_type="application/javascript")
 @app.get("/style.css")
 def css():return FileResponse(BASE/"style.css",media_type="text/css")
 @app.get("/healthz")
-def health():return {"process":"ready" if svc else "starting","build_sha":os.getenv("BUILD_SHA","unknown")} # no personal info
+def health():return {"process":"ready" if svc else "starting","build_sha":os.getenv("BUILD_SHA","unknown"),"revision":"REV004"}
+@app.get("/api/operations",dependencies=[Depends(authorized)])
+def operations():return svc.health()
 @app.get("/api/status",dependencies=[Depends(authorized)])
 def status():return svc.status()
 @app.get("/api/ideas",dependencies=[Depends(authorized)])
@@ -86,7 +107,9 @@ class Kill(BaseModel):
     enabled:bool
 @app.post("/api/kill",dependencies=[Depends(authorized)])
 def kill(r:Kill):
-    with svc.lock:svc.set("kill",r.enabled);svc.event("kill_switch","engaged" if r.enabled else "disengaged")
+    with svc.lock:
+        if not r.enabled and svc.get("recovery_mode",True):raise Gate("exit recovery mode before arming")
+        svc.set("kill",r.enabled);svc.event("kill_switch","engaged" if r.enabled else "disengaged")
     return svc.status()
 class Preview(BaseModel):
     symbol:str
@@ -113,3 +136,47 @@ class Ask(BaseModel):
     question:str
 @app.post("/api/ask",dependencies=[Depends(authorized)])
 def ask(r:Ask):return svc.ask(r.symbol,r.question)
+
+
+class Config(BaseModel):
+    watchlist:list[str]=Field(min_length=1,max_length=100)
+@app.post("/api/config",dependencies=[Depends(authorized)])
+def configure(r:Config):return svc.configure(r.watchlist)
+
+class Recovery(BaseModel):
+    enabled:bool
+@app.post("/api/recovery",dependencies=[Depends(authorized)])
+def recovery(r:Recovery):return svc.set_recovery(r.enabled)
+
+class Cancel(BaseModel):
+    order_id:str=Field(min_length=1,max_length=128)
+    confirmation:str
+@app.post("/api/cancel",dependencies=[Depends(authorized)])
+def cancel(r:Cancel):return svc.cancel_owned_order(r.order_id,r.confirmation)
+
+@app.get("/api/reconciliation",dependencies=[Depends(authorized)])
+def reconciliation():return svc.reconciliation()
+
+advisory_lock=threading.Lock()
+@app.get("/api/advisories",dependencies=[Depends(authorized)])
+def advisories():return svc.advisories()
+@app.post("/api/advisory-scan",dependencies=[Depends(authorized)])
+def advisory_scan():
+    if not advisory_lock.acquire(False):raise Gate("advisory scan already running")
+    try:
+        result=svc.scan_advisory()
+        svc.deliver_advisories()
+        return result
+    finally:advisory_lock.release()
+
+class Backtest(BaseModel):
+    symbol:str=Field(min_length=1,max_length=6)
+    period:int=Field(default=20,ge=2,le=50)
+    cost_bps:float=Field(default=5,ge=0,le=100)
+@app.post("/api/backtest",dependencies=[Depends(authorized)])
+def historical_test(r:Backtest):return svc.backtest_symbol(r.symbol.upper(),r.period,r.cost_bps)
+
+@app.get("/api/ibkr",dependencies=[Depends(authorized)])
+def ibkr_readonly():
+    from .operations import ibkr_snapshot
+    return ibkr_snapshot()

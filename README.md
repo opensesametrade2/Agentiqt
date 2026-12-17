@@ -42,3 +42,6 @@ This is a server-backed implementation, not a hosted demo and not a verified pro
 - https://docs.alpaca.markets/us/docs/options-orders
 - https://site.financialmodelingprep.com/developer/docs/stable/stock-news
 - https://developers.openai.com/api/reference/resources/responses/methods/create
+
+## REV004 upgrade
+See [REV004_RUNBOOK.md](REV004_RUNBOOK.md) for the current controlled migration, security, operational safety, new advisory/relay and backtesting scope. This supersedes the old login and startup guidance above. All external release gates remain open pending evidence.

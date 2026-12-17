@@ -1,0 +1,46 @@
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+test_private_api_and_asset_delivery (test_api.API.test_private_api_and_asset_delivery) ... ok
+test_aggregate_exposure (test_rev004.Operations.test_aggregate_exposure) ... ok
+test_aggregate_loss (test_rev004.Operations.test_aggregate_loss) ... ok
+test_busy_config (test_rev004.Operations.test_busy_config) ... ok
+test_cancel_live_denied (test_rev004.Operations.test_cancel_live_denied) ... ok
+test_config_invalidate (test_rev004.Operations.test_config_invalidate) ... ok
+test_config_persistent (test_rev004.Operations.test_config_persistent) ... ok
+test_confirmed_event_dedupe (test_rev004.Operations.test_confirmed_event_dedupe) ... ok
+test_paper_cancel (test_rev004.Operations.test_paper_cancel) ... ok
+test_reconciliation_account (test_rev004.Operations.test_reconciliation_account) ... ok
+test_recovery_and_risk (test_rev004.Operations.test_recovery_and_risk) ... ok
+test_http_login_and_logout (test_rev004.Security.test_http_login_and_logout) ... ok
+test_logout_revocation (test_rev004.Security.test_logout_revocation) ... ok
+test_no_legacy_default (test_rev004.Security.test_no_legacy_default) ... ok
+test_rate_limit (test_rev004.Security.test_rate_limit) ... ok
+test_session_expiry (test_rev004.Security.test_session_expiry) ... ok
+test_closed_bars_exclude_today (test_rev004.Strategies.test_closed_bars_exclude_today) ... ok
+test_ibkr_unconfigured (test_rev004.Strategies.test_ibkr_unconfigured) ... ok
+test_next_open_not_signal_close (test_rev004.Strategies.test_next_open_not_signal_close) ... ok
+test_relay_unconfigured (test_rev004.Strategies.test_relay_unconfigured) ... ok
+test_supervisor_busy_then_continues (test_rev004.Strategies.test_supervisor_busy_then_continues) ... ok
+test_baseline (test_service.Core.test_baseline) ... ok
+test_qualify (test_service.Core.test_qualify) ... ok
+test_quote (test_service.Core.test_quote) ... ok
+test_rth (test_service.Core.test_rth) ... ok
+test_account_pin (test_service.Integration.test_account_pin) ... ok
+test_confirmation_and_idempotency (test_service.Integration.test_confirmation_and_idempotency) ... ok
+test_expired (test_service.Integration.test_expired) ... ok
+test_kill (test_service.Integration.test_kill) ... ok
+test_live_lock (test_service.Integration.test_live_lock) ... ok
+test_no_short (test_service.Integration.test_no_short) ... ok
+test_partial_fail_closed (test_service.Integration.test_partial_fail_closed) ... ok
+test_restart_kill (test_service.Integration.test_restart_kill) ... ok
+test_scan (test_service.Integration.test_scan) ... ok
+test_size (test_service.Integration.test_size) ... ok
+test_unknown_no_retry (test_service.Integration.test_unknown_no_retry) ... ok
+test_paper_auto_entry (test_service.PaperAuto.test_paper_auto_entry) ... ok
+test_paper_auto_exit_confirmed_entry (test_service.PaperAuto.test_paper_auto_exit_confirmed_entry) ... ok
+test_paper_auto_never_live (test_service.PaperAuto.test_paper_auto_never_live) ... ok
+
+----------------------------------------------------------------------
+Ran 39 tests in 0.529s
+
+OK
