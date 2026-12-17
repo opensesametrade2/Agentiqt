@@ -1,0 +1,46 @@
+name: REV004 verification
+on:
+  push:
+    branches: [main, live, 'rev004/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m compileall -q agentiqt tests
+      - run: node --check web/app.js
+      - name: Test fixtures only
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee ci-test-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: ci-test-results.txt
+      - name: Docker process smoke test, no external services or broker calls
+        shell: bash
+        run: |
+          docker build --build-arg BUILD_SHA="$GITHUB_SHA" -t agentiqt:ci .
+          docker run -d --name agentiqt-ci -p 127.0.0.1:18088:8000 -e ADMIN_TOKEN=fixture-only-secret-000000000000000000000 -e ADMIN_PASSWORD=fixture-only-password -e SCAN_ENABLED=false -e ADVISORY_SCAN_ENABLED=false -e BROKER_MODE=paper -e ENABLE_PAPER_AUTOPILOT=NO -e ENABLE_LIVE_MANUAL=NO agentiqt:ci
+          trap 'docker logs agentiqt-ci; docker rm -f agentiqt-ci' EXIT
+          for i in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18088/healthz > health.json; then break; fi
+            sleep 1
+          done
+          python -c 'import json,os;x=json.load(open("health.json"));assert x["process"]=="ready" and x["build_sha"]==os.environ["GITHUB_SHA"]'
+          test "$(curl --silent -o /dev/null -w '%{http_code}' http://127.0.0.1:18088/api/status)" = 401

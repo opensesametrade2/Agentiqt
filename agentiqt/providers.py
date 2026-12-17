@@ -57,7 +57,7 @@ class Alpaca:
             p["page_token"]=r["next_page_token"]
         raise ProviderError("bars_pagination_cap")
     def stock_bars(self,ticker,start,end):
-        r=self.market("/v2/stocks/bars",{"symbols":ticker,"start":start,"end":end,"timeframe":"1Day","feed":self.stock_feed,"limit":100})
+        r=self.market("/v2/stocks/bars",{"symbols":ticker,"start":start,"end":end,"timeframe":"1Day","feed":self.stock_feed,"limit":1000})
         if r.get("next_page_token"): raise ProviderError("stock_bars_incomplete")
         return r["bars"].get(ticker,[])
     def submit(self,order): return self.broker("/v2/orders",body=order,method="POST")

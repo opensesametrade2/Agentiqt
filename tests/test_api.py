@@ -5,7 +5,7 @@ from agentiqt.app import app
 
 class API(unittest.TestCase):
     def test_private_api_and_asset_delivery(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"ADMIN_TOKEN":"test_token_"+"a"*40,"DB_FILE":d+"/api.db","SCAN_ENABLED":"false","BROKER_MODE":"paper","ENABLE_PAPER_AUTOPILOT":"NO"}):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"ADMIN_TOKEN":"test_token_"+"a"*40,"DB_FILE":d+"/api.db","SCAN_ENABLED":"false","ALLOW_LEGACY_ADMIN_TOKEN":"YES","BROKER_MODE":"paper","ENABLE_PAPER_AUTOPILOT":"NO"}):
             with TestClient(app) as c:
                 self.assertEqual(c.get("/").status_code,200)
                 self.assertIn("AgentIQT",c.get("/").text)
