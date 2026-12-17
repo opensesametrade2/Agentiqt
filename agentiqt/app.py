@@ -41,6 +41,15 @@ async def headers(req,call_next):
     return res
 def authorized(authorization:str=Header(default="")):
     if not auth or not hmac.compare_digest(authorization.encode(),("Bearer "+auth).encode()):raise HTTPException(401,"Authentication required")
+class Login(BaseModel):
+    username:str
+    password:str
+@app.post("/api/login")
+def login(creds:Login):
+    u=os.getenv("ADMIN_USERNAME","admin@agentiqt.com")
+    p=os.getenv("ADMIN_PASSWORD","")
+    if not p or creds.username!=u or creds.password!=p:raise HTTPException(401,"Invalid credentials")
+    return {"ok":True,"token":auth}
 @app.exception_handler(Gate)
 async def gate_error(req,e):return JSONResponse({"detail":str(e)},status_code=409)
 @app.exception_handler(ProviderError)
