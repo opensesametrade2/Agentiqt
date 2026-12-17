@@ -1,0 +1,32 @@
+/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+test_private_api_and_asset_delivery (test_api.API.test_private_api_and_asset_delivery) ... ok
+test_baseline (test_service.Core.test_baseline) ... ok
+test_qualify (test_service.Core.test_qualify) ... ok
+test_quote (test_service.Core.test_quote) ... ok
+test_rth (test_service.Core.test_rth) ... ok
+test_account_pin (test_service.Integration.test_account_pin) ... ok
+test_confirmation_and_idempotency (test_service.Integration.test_confirmation_and_idempotency) ... ok
+test_expired (test_service.Integration.test_expired) ... ok
+test_kill (test_service.Integration.test_kill) ... ok
+test_live_lock (test_service.Integration.test_live_lock) ... ok
+test_no_short (test_service.Integration.test_no_short) ... ok
+test_partial_fail_closed (test_service.Integration.test_partial_fail_closed) ... ok
+test_restart_kill (test_service.Integration.test_restart_kill) ... ok
+test_scan (test_service.Integration.test_scan) ... ok
+test_size (test_service.Integration.test_size) ... ok
+test_unknown_no_retry (test_service.Integration.test_unknown_no_retry) ... ok
+test_paper_auto_entry (test_service.PaperAuto.test_paper_auto_entry) ... ok
+test_paper_auto_exit_confirmed_entry (test_service.PaperAuto.test_paper_auto_exit_confirmed_entry) ... ok
+test_paper_auto_never_live (test_service.PaperAuto.test_paper_auto_never_live) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.195s
+
+OK
+
+19 distinct tests passed (fixture and local API only).
+Python compileall: PASS
+JavaScript node --check: PASS
+Docker build / browser visual QA / external providers / deployment: NOT RUN
+Real orders placed: 0

@@ -1,0 +1,317 @@
+import os, json, sqlite3, threading, uuid, time
+from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from .core import *
+from .providers import Alpaca, ProviderError, news, analysis, discord
+class Gate(RuntimeError): pass
+class Service:
+    def __init__(self,provider=None,db=None):
+        self.api=provider or Alpaca()
+        self.db=db or os.getenv("DB_FILE","/data/agentiqt.sqlite3")
+        self.lock=threading.RLock();self.scan_lock=threading.Lock()
+        self.limits=default_limits()
+        self.watch=list(dict.fromkeys(x.strip().upper() for x in os.getenv("WATCHLIST","SPY,QQQ,AAPL,MSFT,NVDA,TSLA,AMZN,META,GOOGL").split(",") if x.strip()))
+        if not self.watch or len(self.watch)>50 or any(not re.fullmatch(r"[A-Z]{1,6}",x) for x in self.watch):raise Gate("invalid watchlist")
+        with self.conn() as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS ideas(symbol TEXT PRIMARY KEY,data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS alerts(k TEXT PRIMARY KEY,state TEXT NOT NULL,at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,state TEXT NOT NULL,data TEXT NOT NULL,at TEXT NOT NULL);
+            """)
+        self.set("kill",True) # deliberate fail-closed restart
+    def conn(self):
+        c=sqlite3.connect(self.db,timeout=20);c.execute("PRAGMA journal_mode=WAL");return c
+    def get(self,k,default=None):
+        with self.conn() as c:r=c.execute("select v from kv where k=?",(k,)).fetchone()
+        return json.loads(r[0]) if r else default
+    def set(self,k,v):
+        with self.conn() as c:c.execute("insert into kv values(?,?) on conflict(k) do update set v=excluded.v",(k,json.dumps(v,allow_nan=False)))
+    def event(self,kind,detail):
+        with self.conn() as c:c.execute("insert into events(at,kind,detail) values(?,?,?)",(iso(),kind,str(detail)[:300]))
+    def events(self):
+        with self.conn() as c:return [dict(zip(("at","kind","detail"),r)) for r in c.execute("select at,kind,detail from events order by id desc limit 100")]
+    def list(self):
+        with self.conn() as c:result=[json.loads(r[0]) for r in c.execute("select data from ideas")]
+        for i in result:
+            age=(now()-parse(i["observed_at"])).total_seconds()
+            i["stale"]=age>120 or age<0
+            i["actionable"]=i["qualified"] and not i["stale"] and self.get("scan_state")=="complete"
+        return sorted(result,key=lambda i:(i["actionable"],(i["flow"] or {}).get("relative_volume",0)),reverse=True)
+    def find(self,s):
+        return next((x for x in self.list() if x["symbol"]==s),None)
+    def scan(self):
+        if not self.scan_lock.acquire(blocking=False):raise Gate("scan already running")
+        try:
+            self.set("scan_state","running")
+            if not rth(self.api.clock(),now()):
+                self.set("scan_state","outside_session");return
+            results=[];errors=[]
+            for ticker in self.watch:
+                try: results.extend(self.scan_one(ticker))
+                except (ProviderError,ValueError,KeyError,TypeError,Gate) as e:errors.append({"ticker":ticker,"error":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"})
+            with self.conn() as c:
+                c.execute("DELETE FROM ideas")
+                c.executemany("INSERT INTO ideas VALUES(?,?)",[(i["symbol"],json.dumps(i,allow_nan=False)) for i in results])
+            self.set("scan_errors",errors);self.set("last_scan",iso())
+            self.set("scan_state","partial" if errors else "complete")
+            self.event("scan",f"{len(results)} contracts evaluated; {len(errors)} ticker errors")
+            if not errors and rth(self.api.clock(),now()):
+                self.publish_alerts()
+        except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
+            self.set("scan_state","error");self.event("scan_error",str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload")
+        finally:self.scan_lock.release()
+    def scan_one(self,ticker):
+        t=now();q=self.api.stock_quote(ticker)
+        if not fresh_quote(q,now()):raise Gate("stale underlying quote")
+        spot=(float(q["ap"])+float(q["bp"]))/2
+        day=t.astimezone(ET).date()
+        chain=self.api.chain(ticker,spot,day+timedelta(days=self.limits["dte_min"]),day+timedelta(days=self.limits["dte_max"]))
+        ranked=[]
+        for symbol,s in chain.items():
+            try:root,expiry,cp,k=contract_parts(symbol)
+            except ValueError:continue
+            if root!=ticker:continue
+            d=number((s.get("greeks") or {}).get("delta"))
+            if d is not None and self.limits["delta_min"]<=abs(d)<=self.limits["delta_max"]:
+                ranked.append((abs(abs(d)-.5),symbol,cp))
+        # bounded chain shortlist, not full-market coverage
+        selected=[]
+        for cp in ("C","P"):selected.extend([s for _,s,_cp in sorted(ranked) if cp==_cp][:3])
+        if not selected:return []
+        bars=self.api.bars(selected,iso(t-timedelta(days=40)),iso(now()))
+        out=[]
+        for s in selected:
+            meta=self.api.contract(s);uq=self.api.stock_quote(ticker);snap=self.api.quote(s)
+            at=now()
+            if not fresh_quote(uq,at):raise Gate("stale underlying quote during validation")
+            stock=(float(uq["ap"])+float(uq["bp"]))/2
+            idea=qualify(s,snap,meta,bars.get(s,[]),stock,at,self.limits)
+            idea["underlying_quote_at"]=uq["t"];out.append(idea)
+        return out
+    def dossier(self,symbol):
+        i=self.find(symbol)
+        if not i:raise Gate("contract not in latest scan")
+        try: n=news(i["ticker"]);ns="available"
+        except ProviderError:n=[];ns="unavailable"
+        try:
+            b=self.api.stock_bars(i["ticker"],iso(now()-timedelta(days=40)),iso());closes=[number(x.get("c")) for x in b if parse(x["t"]).date()<now().astimezone(ET).date()];closes=[x for x in closes if x is not None and x>0]
+            technical={"completed_daily_closes":closes[-20:],"sma20":sum(closes[-20:])/20 if len(closes)>=20 else None}
+        except (ProviderError,KeyError,TypeError,ValueError):technical={"status":"unavailable"}
+        evidence={"contract_observations":i,"news":n,"news_status":ns,"technical":technical}
+        roles={"SCOUT":"technical trend and price context","FLOW":"relative option volume and liquidity","ATLAS":"news, sources and uncertainty","GUARD":"spread, max loss, quote freshness and other risks"}
+        def run(item):
+            role,focus=item
+            try:return role,{"state":"complete","text":analysis(role,{"focus":focus,**evidence})}
+            except ProviderError as e:return role,{"state":"unavailable","text":str(e)}
+        with ThreadPoolExecutor(max_workers=4) as ex: agents=dict(ex.map(run,roles.items()))
+        result={"evidence":evidence,"agents":agents,"at":iso(),"execution_authority":False}
+        self.set("research:"+symbol,result);self.event("research",symbol)
+        return result
+    def ask(self,symbol,question):
+        dossier=self.get("research:"+symbol)
+        if not dossier:raise Gate("Run four-agent research first")
+        if not 1<=len(question)<=1000:raise Gate("Question must be 1–1000 characters")
+        return {"text":analysis("trade explanation assistant",{"question":question,"dossier":dossier}),"at":iso(),"execution_authority":False}
+    def publish_alerts(self):
+        if os.getenv("DISCORD_ENABLED","false").lower()!="true":return
+        day=now().astimezone(ET).date().isoformat()
+        for i in self.list()[:2]:
+            if not i["actionable"]:continue
+            if not rth(self.api.clock(),now()):break
+            k=day+":"+i["symbol"]
+            with self.conn() as c:
+                cur=c.execute("insert or ignore into alerts values(?,?,?)",(k,"sending",iso()))
+                if cur.rowcount!=1:continue
+            try:
+                receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | NOT a buy/sell instruction; direction/identity unknown.")
+                state="delivered" if receipt.get("id") else "delivery_unknown_no_auto_retry"
+            except ProviderError:state="delivery_unknown_no_auto_retry"
+            with self.conn() as c:c.execute("update alerts set state=? where k=?",(state,k))
+            self.event("alert",k+" "+state)
+    def status(self):
+        return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,
+           "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
+           "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK",
+           "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker")}
+    def broker_view(self):
+        a=self.api.account()
+        return {"mode":self.api.mode,"account":{k:a.get(k) for k in ("status","equity","cash","buying_power","options_buying_power","options_trading_level","trading_blocked")},
+                "positions":self.api.positions(),"orders":self.api.orders("all")}
+    def check_order(self,symbol,qty,side,price=None):
+        if self.get("kill",True):raise Gate("kill switch engaged")
+        if self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")!="I_ACCEPT_LIVE_MANUAL_RISK":raise Gate("live manual routing locked")
+        if type(qty) is not int or not 1<=qty<=int(os.getenv("MAX_CONTRACTS","1")):raise Gate("quantity exceeds configured limit")
+        if side not in {"buy","sell"}:raise Gate("invalid side")
+        clock=self.api.clock();t0=now()
+        if side=="buy" and not rth(clock,t0):raise Gate("entry window closed")
+        if side=="sell" and (clock.get("is_open") is not True or not -2<=(t0-parse(clock["timestamp"])).total_seconds()<=30):raise Gate("broker session closed")
+        root,expiry,cp,k=contract_parts(symbol)
+        meta=self.api.contract(symbol)
+        if meta.get("symbol")!=symbol or meta.get("underlying_symbol")!=root or meta.get("tradable") is not True or meta.get("status")!="active" or number(meta.get("multiplier"))!=100 or number(meta.get("size"))!=100:raise Gate("contract not verified standard")
+        a=self.api.account()
+        if not a.get("id") or a.get("id")!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID"):raise Gate("account identity not pinned")
+        if a.get("trading_blocked") is not False or a.get("status")!="ACTIVE":raise Gate("account unavailable")
+        # Never allow short positions. Fail closed if another order is open.
+        if self.api.orders("open"):raise Gate("open broker order must be reconciled first")
+        with self.conn() as c:
+            if c.execute("select count(*) from tickets where state in ('submitting','unknown')").fetchone()[0]:raise Gate("unresolved submission; reconcile first")
+        positions=self.api.positions()
+        q=self.api.quote(symbol).get("latestQuote") or {};t=now()
+        if not fresh_quote(q,t):raise Gate("quote stale or invalid")
+        if spread(q)>self.limits["spread"]:raise Gate("spread gate")
+        actual=float(q["ap"] if side=="buy" else q["bp"])
+        # Use conservative nickel increment even for penny contracts; rounded buy down, sell up.
+        actual=(math.floor(actual*20+1e-7) if side=="buy" else math.ceil(actual*20-1e-7))/20
+        if actual<=0:raise Gate("invalid rounded limit")
+        if price is not None and (side=="buy" and actual>price or side=="sell" and actual<price):raise Gate("price moved; preview again")
+        limit=actual if price is None else price
+        if side=="buy":
+            i=self.find(symbol)
+            if not i or not i["actionable"]:raise Gate("no recent fully qualified scan")
+            latest=self.api.quote(symbol); ds=number((latest.get("greeks") or {}).get("delta")); oi=number(meta.get("open_interest"))
+            if ds is None or not self.limits["delta_min"]<=abs(ds)<=self.limits["delta_max"] or oi is None or oi<self.limits["oi"]:raise Gate("contract qualification changed")
+            if not fresh_quote(latest.get("latestQuote") or {},now()) or spread(latest["latestQuote"])>self.limits["spread"]:raise Gate("latest quote invalid")
+            if float(latest["latestQuote"]["ap"])>float(q["ap"]):raise Gate("ask moved; retry preview")
+            dte=(expiry-now().astimezone(ET).date()).days
+            if not self.limits["dte_min"]<=dte<=self.limits["dte_max"]:raise Gate("DTE changed")
+            if any(p.get("symbol")==symbol for p in positions):raise Gate("existing position")
+            equity=number(a.get("equity"));cash=number(a.get("cash"));bp=number(a.get("options_buying_power"))
+            if not equity or cash is None or bp is None or min(cash,bp)<limit*qty*100:raise Gate("cash or options buying power insufficient")
+            cap=float(os.getenv("MAX_ORDER_DEBIT","500"))
+            daily=float(os.getenv("MAX_DAILY_DEBIT","1000"))
+            if not 0<cap<=10000 or not 0<daily<=20000:raise Gate("invalid debit limits")
+            debit=limit*qty*100
+            if debit>min(cap,equity*.01):raise Gate("maximum loss budget exceeded")
+            day=t.astimezone(ET).date().isoformat()
+            with self.conn() as c:
+                prior=[json.loads(r[0]) for r in c.execute("select data from tickets where state not in ('preview','expired','cancelled')")]
+            used=sum(x["limit_price"]*x["qty"]*100 for x in prior if x.get("side")=="buy" and x.get("day")==day)
+            if used+debit>daily:raise Gate("daily debit cap exceeded")
+            if any(number(p.get("qty")) is None or number(p.get("qty"))<0 for p in positions):raise Gate("existing short/unknown position")
+        else:
+            owned=next((number(p.get("qty")) for p in positions if p.get("symbol")==symbol and p.get("side")=="long"),None)
+            if owned is None or owned<qty:raise Gate("sell exceeds owned long position")
+        return {"symbol":symbol,"side":side,"qty":qty,"limit_price":limit,"account_id":a["id"],"mode":self.api.mode,"day":t.astimezone(ET).date().isoformat(),"at":iso(t)}
+    def preview(self,s,q,side):
+        with self.lock:
+            o=self.check_order(s,q,side);cid="aiqt-"+uuid.uuid4().hex[:30];o["id"]=cid
+            o["expires_at"]=iso(now()+timedelta(seconds=30))
+            with self.conn() as c:c.execute("insert into tickets values(?,?,?,?)",(cid,"preview",json.dumps(o),iso()))
+            return o
+    def confirm(self,cid,confirmation):
+        with self.lock:
+            with self.conn() as c:r=c.execute("select state,data from tickets where id=?",(cid,)).fetchone()
+            if not r or r[0]!="preview":raise Gate("preview consumed or missing")
+            o=json.loads(r[1])
+            if confirmation!=("SUBMIT "+o["mode"].upper()):raise Gate("explicit order confirmation required")
+            if parse(o["expires_at"])<now():raise Gate("preview expired")
+            latest=self.check_order(o["symbol"],o["qty"],o["side"],o["limit_price"])
+            if latest["account_id"]!=o["account_id"] or latest["mode"]!=o["mode"]:raise Gate("account changed")
+            with self.conn() as c:
+                if c.execute("update tickets set state='submitting' where id=? and state='preview'",(cid,)).rowcount!=1:raise Gate("preview consumed")
+            payload={"symbol":o["symbol"],"qty":str(o["qty"]),"side":o["side"],"type":"limit","limit_price":f"{o['limit_price']:.2f}",
+                     "time_in_force":"day","position_intent":"buy_to_open" if o["side"]=="buy" else "sell_to_close","client_order_id":cid}
+            try:
+                response=self.api.submit(payload)
+                if not response.get("id"):raise ProviderError("missing_broker_order_id")
+                state="broker_acknowledged"
+            except (ProviderError,ValueError,TypeError,KeyError):state="unknown";response={"status":"unknown; reconcile by client order ID"}
+            with self.conn() as c:c.execute("update tickets set state=? where id=?",(state,cid))
+            self.event("order",cid+" "+state)
+            return {"client_order_id":cid,"state":state,"broker_status":response.get("status"),"broker_order_id":response.get("id"),"filled_qty":response.get("filled_qty")}
+    def reconcile(self,cid):
+        with self.lock:
+            with self.conn() as c:r=c.execute("select state from tickets where id=?",(cid,)).fetchone()
+            if not r or r[0] not in {"unknown","submitting","broker_acknowledged"}:raise Gate("unknown ticket")
+            order=self.api.by_client_id(cid)
+            if order.get("client_order_id")!=cid or not order.get("id"):raise Gate("reconciliation mismatch")
+            with self.conn() as c:c.execute("update tickets set state='broker_acknowledged' where id=?",(cid,))
+            self.event("reconcile",cid+" "+str(order.get("status")))
+            return {"state":"broker_acknowledged","broker_status":order.get("status"),"filled_qty":order.get("filled_qty"),"broker_order_id":order.get("id")}
+    def tickets(self):
+        with self.conn() as c:return [{"id":r[0],"state":r[1],"data":json.loads(r[2])} for r in c.execute("select id,state,data from tickets order by at desc limit 100")]
+    def auto_enabled(self):
+        return self.api.mode=="paper" and os.getenv("ENABLE_PAPER_AUTOPILOT")=="I_ACCEPT_PAPER_AUTOMATION"
+    def auto_tick(self):
+        """Paper-only autonomous pilot; deliberately never routes live. One dedicated position.
+        Uncertain submissions and mismatched inventory require operator reconciliation.
+        """
+        if not self.auto_enabled() or self.get("kill",True):return
+        try:
+            with self.lock:
+                self._auto_tick_locked()
+        except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
+            reason=str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"
+            if self.get("auto_blocker")!=reason:self.event("paper_auto_blocked",reason)
+            self.set("auto_blocker",reason)
+    def _auto_tick_locked(self):
+        clock=self.api.clock();t=now()
+        if clock.get("is_open") is not True:return
+        if self.api.account().get("id")!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID"):raise Gate("auto account not pinned")
+        active=self.get("auto_position")
+        positions=self.api.positions()
+        open_orders=self.api.orders("open")
+        terminal={"filled","canceled","expired","rejected","done_for_day"}
+        if active:
+            cid=active.get("pending_id")
+            if cid:
+                # Only broker-reported terminal statuses permit the next state.
+                order=self.api.by_client_id(cid)
+                if order.get("client_order_id")!=cid:raise Gate("auto order identity mismatch")
+                st=order.get("status")
+                if st not in terminal:
+                    # Do not resubmit/cancel automatically; operator may intervene.
+                    raise Gate("auto pending order: "+str(st))
+                self.reconcile(cid)
+                qty=number(order.get("filled_qty"))
+                if qty is None or qty not in (0,1):raise Gate("unexpected auto fill quantity")
+                if active["phase"]=="entry":
+                    if qty==0:
+                        if positions:raise Gate("untracked position during entry")
+                        self.set("auto_position",None);return
+                    avg=number(order.get("filled_avg_price"))
+                    if not avg or avg<=0:raise Gate("missing confirmed entry price")
+                    active.update({"phase":"holding","pending_id":None,"entry_price":avg,"entry_at":order.get("filled_at") or iso(t)})
+                    self.set("auto_position",active)
+                else:
+                    if qty==1:
+                        if positions:raise Gate("position not flat after exit; verify broker")
+                        self.set("auto_position",None);self.event("paper_auto_exit_fill",cid);return
+                    active.update({"phase":"holding","pending_id":None})
+                    self.set("auto_position",active)
+            if len(positions)!=1 or positions[0].get("symbol")!=active["symbol"] or positions[0].get("side")!="long" or number(positions[0].get("qty"))!=1:
+                raise Gate("auto inventory mismatch")
+            if open_orders:raise Gate("auto waits for open order reconciliation")
+            q=self.api.quote(active["symbol"]).get("latestQuote") or {}
+            if not fresh_quote(q,now()):raise Gate("auto exit quote stale")
+            bid=float(q["bp"]);entry=active["entry_price"];elapsed=(t-parse(active["entry_at"])).total_seconds()
+            _,exp,_,_=contract_parts(active["symbol"])
+            reason=active.get("exit_reason")
+            if not reason:
+                if bid<=entry*.8:reason="paper_stop_threshold"
+                elif bid>=entry*1.4:reason="paper_target_threshold"
+                elif elapsed>=3600:reason="paper_time_exit"
+                elif (exp-t.astimezone(ET).date()).days<=1:reason="paper_expiry_guard"
+            if reason:
+                p=self.preview(active["symbol"],1,"sell")
+                active.update({"phase":"exit","pending_id":p["id"],"exit_reason":reason});self.set("auto_position",active)
+                self.confirm(p["id"],"SUBMIT PAPER")
+                self.event("paper_auto_exit_requested",reason)
+            self.set("auto_blocker",None)
+            return
+        if positions or open_orders:raise Gate("auto requires dedicated flat paper account")
+        if not rth(clock,t):return
+        day=t.astimezone(ET).date().isoformat()
+        if self.get("auto_last_entry_day")==day:return
+        i=next((x for x in self.list() if x["actionable"]),None)
+        if not i:return
+        p=self.preview(i["symbol"],1,"buy")
+        # Persist intention before sending; uncertain state is never retried blindly.
+        self.set("auto_position",{"symbol":i["symbol"],"phase":"entry","pending_id":p["id"]})
+        self.set("auto_last_entry_day",day)
+        self.confirm(p["id"],"SUBMIT PAPER")
+        self.event("paper_auto_entry_requested",i["symbol"])
+        self.set("auto_blocker",None)
