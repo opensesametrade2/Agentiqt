@@ -1,8 +1,17 @@
 services:
   agentiqt:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_SHA: ${BUILD_SHA:-unknown}
     restart: unless-stopped
     env_file: .env
+    environment:
+      BUILD_SHA: ${BUILD_SHA:-unknown}
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp"]
     ports: ["127.0.0.1:8088:8000"]
     volumes: ["agentiqt_data:/data"]
     healthcheck:

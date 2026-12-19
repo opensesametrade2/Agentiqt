@@ -28,3 +28,6 @@ Do not enable live manual routing before owner approval; live autopilot is not i
 
 ### Required evidence packet
 Record provider tier, API HTTP status (redacted), source timestamps, representative raw request/response IDs, candidate gate outcomes, broker order status and client ID, confirmed filled quantity, paper order close reconciliation, Discord test message ID and timestamp, CI logs and deployment SHA. Do not include secrets. Keep a separate test vs production channel and account. Do not label fixture outputs production.
+
+## REV004 additional controls
+Keep G01–G20 OPEN pending external evidence. Verify expiring/revocable sessions and migration (G02); scanner heartbeat and concurrent scans (G06); closed-bar advisory/outbox, separate Discord and Android receipts (G10); aggregate exposure and loss gates (G18); owned paper cancellation, restart/recovery/reconciliation (G14–G17); provider/relay contracts, CI SHA and backup/restore (G01/G19). Closed local fixture checks are not live acceptance.
