@@ -4,10 +4,14 @@ class ProviderError(RuntimeError): pass
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*a,**kw): return None
 OPENER=urllib.request.build_opener(NoRedirect)
+# Discord/Cloudflare rejects requests without a User-Agent with HTTP 403
+# "error code: 1010", which looks like a dead webhook but is not. urllib does
+# not send one by default, so every outbound call carries an explicit UA.
+USER_AGENT="AgentIQT-REV004 (+https://agentiqt.com, 1.0)"
 def request(base,path,params=None,headers=None,body=None,method=None,timeout=20):
     url=base+path+("?" + urllib.parse.urlencode(params) if params else "")
     data=None if body is None else json.dumps(body,allow_nan=False).encode()
-    req=urllib.request.Request(url,data=data,headers={"Accept":"application/json","Content-Type":"application/json",**(headers or {})},method=method)
+    req=urllib.request.Request(url,data=data,headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":USER_AGENT,**(headers or {})},method=method)
     try:
         with OPENER.open(req,timeout=timeout) as r:
             payload=r.read(10_000_001)
