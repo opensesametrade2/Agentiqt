@@ -28,6 +28,10 @@ jobs:
           if [ -f requirements.txt ]; then
             python -m pip install --quiet -r requirements.txt
           fi
+          # fastapi.testclient wraps starlette.testclient, which refuses to
+          # import without httpx. It is a TEST-only dependency: the app itself
+          # never imports it, so it stays out of requirements.txt/the image.
+          python -m pip install --quiet httpx
 
       - name: Run test suite
         run: python -m pytest tests/ -q
