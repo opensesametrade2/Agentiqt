@@ -1,0 +1,172 @@
+"""REV004 operational extensions. Extends existing Service, no new live execution channel."""
+import os,json,re
+from datetime import timedelta
+from .core import now, iso, parse, number, rth, ET
+from .providers import ProviderError
+from .strategy import completed_bars,cross_signals,backtest
+from .operations import CHANNELS,relay,event_id
+
+class Institutional:
+    def init_institutional(self):
+        with self.conn() as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS advisory_events(id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS outbox(event_id TEXT NOT NULL,channel TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,at TEXT NOT NULL,PRIMARY KEY(event_id,channel));
+            CREATE TABLE IF NOT EXISTS broker_reconciliation(ticket_id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
+            UPDATE outbox SET state='delivery_unknown' WHERE state='sending';
+            PRAGMA user_version=4;
+            """)
+        self.set("scan_state","not_started")
+        self.set("scan_heartbeat",None)
+        self.set("auto_heartbeat",None)
+        self.set("recovery_mode",True)
+        config=self.get("scanner_config",{})
+        if config:
+            self.watch=self.validate_watchlist(config["watchlist"])
+    def validate_watchlist(self,items):
+        from .service import Gate
+        if not isinstance(items,list) or not all(isinstance(x,str) for x in items): raise Gate("invalid watchlist")
+        result=list(dict.fromkeys(x.strip().upper() for x in items))
+        if not 1<=len(result)<=100 or any(not re.fullmatch(r"[A-Z]{1,6}",x) for x in result):raise Gate("watchlist must contain 1–100 unique standard symbols")
+        return result
+    def configure(self,items):
+        from .service import Gate
+        result=self.validate_watchlist(items)
+        if not self.scan_lock.acquire(False):raise Gate("scan in progress; retry configuration later")
+        try:
+            self.watch=result
+            self.set("scanner_config",{"watchlist":result})
+            self.set("scan_state","not_started")
+            self.event("scanner_configuration",f"{len(result)} symbols; rescan required")
+        finally:self.scan_lock.release()
+        return self.status()
+    def health(self):
+        scan_enabled=os.getenv("SCAN_ENABLED","true").lower()=="true"
+        age=None
+        heartbeat=self.get("scan_heartbeat")
+        if heartbeat:age=max(0,(now()-parse(heartbeat)).total_seconds())
+        interval=max(60,int(os.getenv("SCAN_INTERVAL_SECONDS","90")))
+        return {"revision":"REV004","scan_enabled":scan_enabled,"scan_heartbeat":heartbeat,"scan_heartbeat_age_seconds":age,
+            "scan_loop_stale":scan_enabled and (age is None or age>max(3*interval,600)),
+            "auto_heartbeat":self.get("auto_heartbeat"),"recovery_mode":self.get("recovery_mode",True),
+            "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started")}
+    def set_recovery(self,enabled):
+        from .service import Gate
+        with self.lock:
+            if enabled:
+                self.set("kill",True);self.set("recovery_mode",True)
+            else:
+                # Exit recovery requires broker identity, no open/uncertain orders; does not arm.
+                account=self.api.account()
+                if not account.get("id") or account["id"]!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID"):
+                    raise Gate("broker account not pinned")
+                if self.api.orders("open"):raise Gate("open broker orders must be resolved first")
+                with self.conn() as c:
+                    if c.execute("SELECT COUNT(*) FROM tickets WHERE state IN ('unknown','submitting')").fetchone()[0]:raise Gate("unresolved tickets")
+                self.set("kill",True);self.set("recovery_mode",False)
+            self.event("recovery_mode",str(enabled))
+        return self.status()
+    def risk_check(self,account,positions,debit):
+        from .service import Gate
+        equity=number(account.get("equity"))
+        prior=number(account.get("last_equity"))
+        if not equity or not prior or equity<=0 or prior<=0:raise Gate("daily equity baseline unavailable")
+        loss_limit=float(os.getenv("MAX_DAILY_EQUITY_LOSS_PCT","2"))
+        exp_limit=float(os.getenv("MAX_ACCOUNT_OPTION_DEBIT_PCT","3"))
+        if not 0<loss_limit<=5 or not 0<exp_limit<=10:raise Gate("invalid aggregate risk limits")
+        if (prior-equity)/prior*100>=loss_limit:raise Gate("daily equity loss limit")
+        exposure=0.
+        for p in positions:
+            # Dedicated account: include conservative greater of remaining cost basis / market value.
+            qty=number(p.get("qty"));basis=number(p.get("cost_basis"));mv=number(p.get("market_value"))
+            if p.get("asset_class")!="us_option" or p.get("side")!="long" or qty is None or qty<=0 or basis is None or mv is None or basis<0 or mv<0:
+                raise Gate("unverified or non-option account exposure")
+            exposure+=max(basis,mv)
+        if exposure+debit>equity*exp_limit/100:raise Gate("aggregate account option exposure limit")
+    def cancel_owned_order(self,order_id,confirmation):
+        from .service import Gate
+        if confirmation!="CANCEL PAPER ORDER" or self.api.mode!="paper":raise Gate("paper-only explicit cancellation")
+        with self.lock:
+            account=self.api.account()
+            if not account.get("id") or account["id"]!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID"):raise Gate("account not pinned")
+            order=next((x for x in self.api.orders("open") if x.get("id")==order_id),None)
+            if not order:raise Gate("order not currently open")
+            cid=order.get("client_order_id","")
+            with self.conn() as c:ticket=c.execute("SELECT data FROM tickets WHERE id=?",(cid,)).fetchone()
+            if not ticket:raise Gate("order not managed by AgentIQT")
+            data=json.loads(ticket[0])
+            if data["account_id"]!=account["id"] or data["symbol"]!=order.get("symbol") or data["side"]!=order.get("side") or data["mode"]!="paper":raise Gate("order identity mismatch")
+            self.set("kill",True);self.set("recovery_mode",True)
+            try:self.api.cancel(order_id)
+            except ProviderError:
+                self.event("cancel_unknown",cid);raise Gate("cancellation uncertain; check broker directly, do not retry blindly")
+            self.event("cancel_requested",cid)
+            return {"state":"cancel_requested","client_order_id":cid,"terminal":False}
+    def record_reconciliation(self,cid,order):
+        sanitized={k:order.get(k) for k in ("id","client_order_id","status","symbol","side","qty","filled_qty","filled_avg_price","filled_at")}
+        with self.conn() as c:c.execute("INSERT INTO broker_reconciliation VALUES(?,?,?) ON CONFLICT(ticket_id) DO UPDATE SET data=excluded.data,at=excluded.at",(cid,json.dumps(sanitized),iso()))
+    def reconciliation(self):
+        with self.conn() as c:return [{"ticket_id":r[0],"broker":json.loads(r[1]),"at":r[2]} for r in c.execute("SELECT ticket_id,data,at FROM broker_reconciliation ORDER BY at DESC LIMIT 100")]
+    def strategy_bars(self,symbol,days=120):
+        from .service import Gate
+        if symbol not in self.watch:raise Gate("symbol must be in configured universe")
+        return completed_bars(self.api.stock_bars(symbol,iso(now()-timedelta(days=days)),iso()),now())
+    def backtest_symbol(self,symbol,period,cost):
+        from .service import Gate
+        try:return backtest(self.strategy_bars(symbol,120),period,cost)
+        except ValueError as e:raise Gate(str(e))
+    def scan_advisory(self):
+        """Only most recently completed session signals; one event per strategy/symbol/bar/side."""
+        from .service import Gate
+        if not rth(self.api.clock(),now()):raise Gate("advisory publish window closed")
+        # strategy scan deliberately separate from the existing options scan; no mixed results.
+        period=int(os.getenv("ADVISORY_SMA_PERIOD","20"))
+        if not 2<=period<=50:raise Gate("invalid advisory period")
+        events=[];errors=[]
+        for symbol in list(self.watch):
+            try:
+                bars=self.strategy_bars(symbol)
+                if len(bars)<period+1:raise ValueError("insufficient completed daily bars")
+                # Weekend/holiday gaps allowed, but old feed data cannot be promoted as current.
+                age=(now().astimezone(ET).date()-parse(bars[-1]["date"]).date()).days
+                if not 1<=age<=4:raise ValueError("stale completed daily bar")
+                ss=cross_signals(bars,period)
+                if not ss or ss[-1]["index"]!=len(bars)-1:continue
+                s=ss[-1]
+                e={**s,"id":event_id(symbol,s["side"],s["bar_date"],period),"symbol":symbol,"strategy":"daily_sma_cross","period":period,
+                   "confirmed_closed_bar":True,"execution_authority":False,"observed_at":iso(),"asset_class":"stock"}
+                events.append(e)
+            except (ProviderError,ValueError,TypeError,KeyError,Gate) as e:
+                errors.append({"symbol":symbol,"reason":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_or_incomplete_bars"})
+        if errors:
+            self.set("advisory_status",{"state":"partial","errors":errors,"at":iso()})
+            return {"state":"partial","events":[],"errors":errors}
+        with self.conn() as c:
+            for e in events:
+                inserted=c.execute("INSERT OR IGNORE INTO advisory_events VALUES(?,?,?)",(e["id"],json.dumps(e),iso())).rowcount
+                if not inserted:continue
+                for ch in CHANNELS:
+                    enabled=os.getenv(ch.upper()+"_ADVISORY_ENABLED","false").lower()=="true"
+                    if enabled:c.execute("INSERT INTO outbox VALUES(?,?,?,?,?)",(e["id"],ch,"pending",None,iso()))
+        self.set("advisory_status",{"state":"complete","at":iso(),"count":len(events)})
+        return {"state":"complete","events":events,"errors":[]}
+    def deliver_advisories(self):
+        if not rth(self.api.clock(),now()):return
+        with self.conn() as c:rows=c.execute("SELECT o.event_id,o.channel,e.data FROM outbox o JOIN advisory_events e ON e.id=o.event_id WHERE o.state='pending' ORDER BY o.at LIMIT 20").fetchall()
+        for eid,ch,raw in rows:
+            if not rth(self.api.clock(),now()):return
+            if ch not in CHANNELS or os.getenv(ch.upper()+"_ADVISORY_ENABLED","false").lower()!="true":continue
+            e=json.loads(raw)
+            with self.conn() as c:
+                if (now()-parse(e["observed_at"])).total_seconds()>300:
+                    c.execute("UPDATE outbox SET state='expired',at=? WHERE event_id=? AND channel=? AND state='pending'",(iso(),eid,ch));continue
+                if c.execute("UPDATE outbox SET state='sending',at=? WHERE event_id=? AND channel=? AND state='pending'",(iso(),eid,ch)).rowcount!=1:continue
+            try:receipt=relay(ch,e);state="delivered"
+            except (ProviderError,ValueError,TypeError,KeyError):receipt=None;state="delivery_unknown"
+            with self.conn() as c:c.execute("UPDATE outbox SET state=?,receipt=?,at=? WHERE event_id=? AND channel=?",(state,receipt,iso(),eid,ch))
+            self.event("advisory_delivery",f"{eid[:12]} {ch} {state}")
+    def advisories(self):
+        with self.conn() as c:
+            events=[json.loads(r[0]) for r in c.execute("SELECT data FROM advisory_events ORDER BY at DESC LIMIT 100")]
+            deliveries=[dict(zip(("event_id","channel","state","receipt","at"),r)) for r in c.execute("SELECT event_id,channel,state,receipt,at FROM outbox ORDER BY at DESC LIMIT 100")]
+        return {"status":self.get("advisory_status",{"state":"not_started"}),"events":events,"deliveries":deliveries}

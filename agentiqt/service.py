@@ -4,14 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 from .core import *
 from .providers import Alpaca, ProviderError, news, analysis, discord
 class Gate(RuntimeError): pass
-class Service:
+from .institutional import Institutional
+class Service(Institutional):
     def __init__(self,provider=None,db=None):
         self.api=provider or Alpaca()
         self.db=db or os.getenv("DB_FILE","/data/agentiqt.sqlite3")
         self.lock=threading.RLock();self.scan_lock=threading.Lock()
         self.limits=default_limits()
         self.watch=list(dict.fromkeys(x.strip().upper() for x in os.getenv("WATCHLIST","SPY,QQQ,AAPL,MSFT,NVDA,TSLA,AMZN,META,GOOGL").split(",") if x.strip()))
-        if not self.watch or len(self.watch)>50 or any(not re.fullmatch(r"[A-Z]{1,6}",x) for x in self.watch):raise Gate("invalid watchlist")
+        if not self.watch or len(self.watch)>100 or any(not re.fullmatch(r"[A-Z]{1,6}",x) for x in self.watch):raise Gate("invalid watchlist")
         with self.conn() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS ideas(symbol TEXT PRIMARY KEY,data TEXT NOT NULL);
@@ -21,6 +22,7 @@ class Service:
             CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,state TEXT NOT NULL,data TEXT NOT NULL,at TEXT NOT NULL);
             """)
         self.set("kill",True) # deliberate fail-closed restart
+        self.init_institutional()
     def conn(self):
         c=sqlite3.connect(self.db,timeout=20);c.execute("PRAGMA journal_mode=WAL");return c
     def get(self,k,default=None):
@@ -44,7 +46,7 @@ class Service:
     def scan(self):
         if not self.scan_lock.acquire(blocking=False):raise Gate("scan already running")
         try:
-            self.set("scan_state","running")
+            self.set("scan_heartbeat",iso());self.set("scan_state","running")
             if not rth(self.api.clock(),now()):
                 self.set("scan_state","outside_session");return
             results=[];errors=[]
@@ -61,7 +63,9 @@ class Service:
                 self.publish_alerts()
         except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
             self.set("scan_state","error");self.event("scan_error",str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload")
-        finally:self.scan_lock.release()
+        finally:
+            try:self.set("scan_heartbeat",iso())
+            finally:self.scan_lock.release()
     def scan_one(self,ticker):
         t=now();q=self.api.stock_quote(ticker)
         if not fresh_quote(q,now()):raise Gate("stale underlying quote")
@@ -134,15 +138,16 @@ class Service:
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
            "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,
            "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
-           "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK",
-           "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker")}
+           "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
+           "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
     def broker_view(self):
         a=self.api.account()
         return {"mode":self.api.mode,"account":{k:a.get(k) for k in ("status","equity","cash","buying_power","options_buying_power","options_trading_level","trading_blocked")},
                 "positions":self.api.positions(),"orders":self.api.orders("all")}
     def check_order(self,symbol,qty,side,price=None):
         if self.get("kill",True):raise Gate("kill switch engaged")
-        if self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")!="I_ACCEPT_LIVE_MANUAL_RISK":raise Gate("live manual routing locked")
+        if self.get("recovery_mode",True):raise Gate("recovery mode engaged")
+        if self.api.mode=="live" and (os.getenv("ENABLE_LIVE_MANUAL")!="I_ACCEPT_LIVE_MANUAL_RISK" or os.getenv("REV004_LIVE_APPROVED")!="YES"):raise Gate("live manual routing locked")
         if type(qty) is not int or not 1<=qty<=int(os.getenv("MAX_CONTRACTS","1")):raise Gate("quantity exceeds configured limit")
         if side not in {"buy","sell"}:raise Gate("invalid side")
         clock=self.api.clock();t0=now()
@@ -185,6 +190,7 @@ class Service:
             if not 0<cap<=10000 or not 0<daily<=20000:raise Gate("invalid debit limits")
             debit=limit*qty*100
             if debit>min(cap,equity*.01):raise Gate("maximum loss budget exceeded")
+            self.risk_check(a,positions,debit)
             day=t.astimezone(ET).date().isoformat()
             with self.conn() as c:
                 prior=[json.loads(r[0]) for r in c.execute("select data from tickets where state not in ('preview','expired','cancelled')")]
@@ -220,15 +226,20 @@ class Service:
                 state="broker_acknowledged"
             except (ProviderError,ValueError,TypeError,KeyError):state="unknown";response={"status":"unknown; reconcile by client order ID"}
             with self.conn() as c:c.execute("update tickets set state=? where id=?",(state,cid))
+            if state=="broker_acknowledged":self.record_reconciliation(cid,{**response,"client_order_id":cid})
             self.event("order",cid+" "+state)
             return {"client_order_id":cid,"state":state,"broker_status":response.get("status"),"broker_order_id":response.get("id"),"filled_qty":response.get("filled_qty")}
     def reconcile(self,cid):
         with self.lock:
-            with self.conn() as c:r=c.execute("select state from tickets where id=?",(cid,)).fetchone()
+            with self.conn() as c:r=c.execute("select state,data from tickets where id=?",(cid,)).fetchone()
             if not r or r[0] not in {"unknown","submitting","broker_acknowledged"}:raise Gate("unknown ticket")
+            ticket=json.loads(r[1]);acct=self.api.account()
+            if acct.get("id")!=ticket["account_id"] or acct.get("id")!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID") or self.api.mode!=ticket["mode"]:raise Gate("reconciliation account mismatch")
             order=self.api.by_client_id(cid)
+            if order.get("symbol")!=ticket["symbol"] or order.get("side")!=ticket["side"]:raise Gate("reconciliation order mismatch")
             if order.get("client_order_id")!=cid or not order.get("id"):raise Gate("reconciliation mismatch")
             with self.conn() as c:c.execute("update tickets set state='broker_acknowledged' where id=?",(cid,))
+            self.record_reconciliation(cid,order)
             self.event("reconcile",cid+" "+str(order.get("status")))
             return {"state":"broker_acknowledged","broker_status":order.get("status"),"filled_qty":order.get("filled_qty"),"broker_order_id":order.get("id")}
     def tickets(self):
@@ -249,7 +260,7 @@ class Service:
             self.set("auto_blocker",reason)
     def _auto_tick_locked(self):
         clock=self.api.clock();t=now()
-        if clock.get("is_open") is not True:return
+        if clock.get("is_open") is not True or not -2<=(t-parse(clock["timestamp"])).total_seconds()<=30:return
         if self.api.account().get("id")!=os.getenv("EXPECTED_BROKER_ACCOUNT_ID"):raise Gate("auto account not pinned")
         active=self.get("auto_position")
         positions=self.api.positions()
@@ -258,6 +269,16 @@ class Service:
         if active:
             cid=active.get("pending_id")
             if cid:
+                # A preview persisted before confirmation can be abandoned safely only if
+                # its durable ticket still says preview (no sending transition occurred).
+                with self.conn() as c: local=c.execute("SELECT state FROM tickets WHERE id=?",(cid,)).fetchone()
+                if local and local[0]=="preview":
+                    with self.conn() as c:c.execute("UPDATE tickets SET state='expired' WHERE id=? AND state='preview'",(cid,))
+                    if active["phase"]=="entry":
+                        if positions:raise Gate("untracked position after unsent preview")
+                        self.set("auto_position",None);self.event("auto_unsent_preview",cid);return
+                    active.update({"phase":"holding","pending_id":None})
+                    self.set("auto_position",active);self.event("auto_unsent_preview",cid);return
                 # Only broker-reported terminal statuses permit the next state.
                 order=self.api.by_client_id(cid)
                 if order.get("client_order_id")!=cid:raise Gate("auto order identity mismatch")

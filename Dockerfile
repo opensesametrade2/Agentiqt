@@ -1,4 +1,6 @@
 FROM python:3.12-slim
+ARG BUILD_SHA=unknown
+ENV BUILD_SHA=${BUILD_SHA}
 WORKDIR /app
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt && groupadd -r app && useradd -r -g app -d /app app && mkdir /data && chown app:app /data

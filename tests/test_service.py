@@ -22,14 +22,14 @@ class Fake:
     def bars(self,*a):return {S:bars()}
     def quote(self,s):return snapshot()
     def contract(self,s):return metadata()
-    def account(self):return {"id":"paper-1","status":"ACTIVE","trading_blocked":False,"equity":"1000000","cash":"1000000","options_buying_power":"1000000"}
+    def account(self):return {"id":"paper-1","status":"ACTIVE","trading_blocked":False,"equity":"1000000","last_equity":"1000000","cash":"1000000","options_buying_power":"1000000"}
     def positions(self):return []
     def orders(self,*a):return []
     def submit(self,o):
         self.submitted.append(o)
         if self.fails:raise ProviderError("provider_transport_or_json_error")
         return {"id":"order-id","status":"accepted","filled_qty":"0"}
-    def by_client_id(self,cid):return {"client_order_id":cid,"id":"order-id","status":"filled","filled_qty":"1"}
+    def by_client_id(self,cid):return {"client_order_id":cid,"symbol":S,"side":"buy","id":"order-id","status":"filled","filled_qty":"1"}
 class Core(unittest.TestCase):
     def test_quote(self):
         self.assertTrue(fresh_quote(quote(),T))
@@ -56,7 +56,7 @@ class ServiceFixture(unittest.TestCase):
         self.time=patch("agentiqt.service.now",return_value=T);self.time.start();self.addCleanup(self.time.stop)
         self.f=Fake();self.f.submitted=[];self.f.fails=False
         self.s=Service(self.f,self.temp.name+"/test.db");self.s.scan()
-    def arm(self):self.s.set("kill",False)
+    def arm(self):self.s.set("recovery_mode",False);self.s.set("kill",False)
 class Integration(ServiceFixture):
     def test_scan(self):
         self.assertEqual(self.s.status()["scan"],"complete")
@@ -121,7 +121,7 @@ class PaperAuto(ServiceFixture):
         self.arm()
         with patch.dict(os.environ,{"ENABLE_PAPER_AUTOPILOT":"I_ACCEPT_PAPER_AUTOMATION"}):
             self.s.auto_tick();cid=self.s.get("auto_position")["pending_id"]
-            self.f.by_client_id=lambda c:{"client_order_id":c,"id":"order-id","status":"filled","filled_qty":"1","filled_avg_price":"3","filled_at":T.isoformat()}
+            self.f.by_client_id=lambda c:{"client_order_id":c,"symbol":S,"side":"buy","id":"order-id","status":"filled","filled_qty":"1","filled_avg_price":"3","filled_at":T.isoformat()}
             self.f.positions=lambda:[{"symbol":S,"side":"long","qty":"1"}]
             self.s.auto_tick()
             self.assertEqual(len(self.f.submitted),2)
