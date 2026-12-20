@@ -114,3 +114,31 @@ test('app.js after sign-in: a provider outage keeps the session, a real 401 ends
   assert.equal(p.el('loginMsg').textContent, 'Your session expired. Sign in again.');
   assert.equal(p.calls.at(-1).auth, 'Bearer session-token');
 });
+
+test('app.js observer session: status line says read-only and operator controls are disabled', async () => {
+  const controls = ['scan', 'kill', 'advisoryScan', 'recover', 'refresh', 'logout', 'filter'].map(id => ({id, disabled: false, title: '', closest: () => null}));
+  const navButton = {id: '', disabled: false, title: '', closest: s => (s === 'nav' ? {} : null)};
+  for (const role of ['observer', 'operator', undefined]) {
+    for (const c of [...controls, navButton]) { c.disabled = false; c.title = ''; }
+    const p = page(async url => {
+      if (url === '/api/login') return res(200, {ok: true, token: 't', expires_in: 3600, role});
+      if (url === '/api/ideas') return res(200, []);
+      if (url === '/api/status') return res(200, {...STATUS, observation_only: true});
+      return res(404, {detail: 'Not Found'});
+    });
+    p.box.document.querySelectorAll = sel => (sel.startsWith('#workspace') ? [...controls, navButton] : []);
+    await p.submit();
+    assert.equal(p.el('workspace').hidden, false, p.el('loginMsg').textContent);
+    const line = p.el('status').textContent;
+    assert.match(line, /OBSERVATION ONLY/);
+    const off = controls.filter(c => c.disabled).map(c => c.id);
+    if (role === 'observer') {
+      assert.match(line, /READ-ONLY OBSERVER$/);
+      assert.deepEqual(off, ['scan', 'kill', 'advisoryScan', 'recover']);          // refresh, logout, filter and the nav stay usable
+      assert.equal(navButton.disabled, false);
+    } else {
+      assert.doesNotMatch(line, /OBSERVER/);
+      assert.deepEqual(off, []);
+    }
+  }
+});

@@ -35,6 +35,8 @@ def delivery_interval():
 @asynccontextmanager
 async def lifespan(app):
     global svc,auth
+    # Sessions, the scan lock and the advisory lock live in this process: a second worker would split them.
+    if os.getenv("WEB_CONCURRENCY","1").strip() not in ("","1"):raise RuntimeError("AgentIQT must run exactly one worker (WEB_CONCURRENCY=1)")
     auth=Sessions();svc=Service()
     interval=max(60,int(os.getenv("SCAN_INTERVAL_SECONDS","90")))
     tasks=[]
@@ -67,13 +69,27 @@ async def headers(req,call_next):
 def authorized(authorization:str=Header(default="")):
     if not auth:raise HTTPException(401,"Authentication required")
     return auth.authorize(authorization)
+def operator(token:str=Depends(authorized)):
+    # Every state-changing or provider-spending endpoint (all POSTs except logout). An observer session reads only.
+    if auth.role(token)!="operator":raise HTTPException(403,"Observer role is read-only")
+    return token
+def client_ip(request):
+    """Rate-limit key. X-Forwarded-For is believed ONLY when the socket peer is a configured proxy, and then
+    only its right-most entry that is not itself a trusted proxy (the part our own proxy wrote)."""
+    peer=request.client.host if request.client else "unknown"
+    trusted={x.strip() for x in os.getenv("TRUSTED_PROXY_IPS","").split(",") if x.strip()}
+    if peer not in trusted:return peer
+    for hop in reversed([x.strip() for x in request.headers.get("x-forwarded-for","").split(",") if x.strip()]):
+        if hop not in trusted:return hop[:64]
+    return peer
 class Login(BaseModel):
     username:str=Field(min_length=1,max_length=254)
     password:str=Field(min_length=1,max_length=512)
 @app.post("/api/login")
 def login(creds:Login,request:Request):
-    client=request.client.host if request.client else "unknown"
-    return auth.login(client,creds.username,creds.password)
+    return auth.login(client_ip(request),creds.username,creds.password)
+@app.get("/api/session")
+def session(token:str=Depends(authorized)):return {"role":auth.role(token)}
 @app.post("/api/logout")
 def logout(token:str=Depends(authorized)):
     auth.revoke(token)
@@ -96,7 +112,7 @@ def health():return {"process":"ready" if svc else "starting","build_sha":os.get
 @app.get("/api/operations",dependencies=[Depends(authorized)])
 def operations():return svc.health()
 @app.get("/api/status",dependencies=[Depends(authorized)])
-def status():return svc.status()
+def status():return {**svc.status(),"auth":auth.config_report()}
 @app.get("/api/ideas",dependencies=[Depends(authorized)])
 def ideas():return svc.list()
 @app.get("/api/events",dependencies=[Depends(authorized)])
@@ -109,60 +125,60 @@ def alert_ledger():return svc.alert_ledger()
 def tickets():return svc.tickets()
 @app.get("/api/broker",dependencies=[Depends(authorized)])
 def broker():return svc.broker_view()
-@app.post("/api/scan",dependencies=[Depends(authorized)])
+@app.post("/api/scan",dependencies=[Depends(operator)])
 def scan():svc.scan();return svc.status()
 class Research(BaseModel):
     symbol:str
-@app.post("/api/research",dependencies=[Depends(authorized)])
+@app.post("/api/research",dependencies=[Depends(operator)])
 def research(r:Research):
     if not research_lock.acquire(False):raise Gate("research already running")
     try:return svc.dossier(r.symbol)
     finally:research_lock.release()
 class Kill(BaseModel):
     enabled:bool
-@app.post("/api/kill",dependencies=[Depends(authorized)])
+@app.post("/api/kill",dependencies=[Depends(operator)])
 def kill(r:Kill):return svc.set_kill(r.enabled)
 class Preview(BaseModel):
     symbol:str
     qty:StrictInt
     side:str
-@app.post("/api/preview",dependencies=[Depends(authorized)])
+@app.post("/api/preview",dependencies=[Depends(operator)])
 def preview(r:Preview):
     if svc.auto_enabled():raise Gate("manual routing disabled while paper autopilot configured")
     return svc.preview(r.symbol,r.qty,r.side)
 class Confirm(BaseModel):
     id:str
     confirmation:str
-@app.post("/api/confirm",dependencies=[Depends(authorized)])
+@app.post("/api/confirm",dependencies=[Depends(operator)])
 def confirm(r:Confirm):
     if svc.auto_enabled():raise Gate("manual routing disabled while paper autopilot configured")
     return svc.confirm(r.id,r.confirmation)
 class Reconcile(BaseModel):
     id:str
-@app.post("/api/reconcile",dependencies=[Depends(authorized)])
+@app.post("/api/reconcile",dependencies=[Depends(operator)])
 def reconcile(r:Reconcile):return svc.reconcile(r.id)
 
 class Ask(BaseModel):
     symbol:str
     question:str
-@app.post("/api/ask",dependencies=[Depends(authorized)])
+@app.post("/api/ask",dependencies=[Depends(operator)])
 def ask(r:Ask):return svc.ask(r.symbol,r.question)
 
 
 class Config(BaseModel):
     watchlist:list[str]=Field(min_length=1,max_length=100)
-@app.post("/api/config",dependencies=[Depends(authorized)])
+@app.post("/api/config",dependencies=[Depends(operator)])
 def configure(r:Config):return svc.configure(r.watchlist)
 
 class Recovery(BaseModel):
     enabled:bool
-@app.post("/api/recovery",dependencies=[Depends(authorized)])
+@app.post("/api/recovery",dependencies=[Depends(operator)])
 def recovery(r:Recovery):return svc.set_recovery(r.enabled)
 
 class Cancel(BaseModel):
     order_id:str=Field(min_length=1,max_length=128)
     confirmation:str
-@app.post("/api/cancel",dependencies=[Depends(authorized)])
+@app.post("/api/cancel",dependencies=[Depends(operator)])
 def cancel(r:Cancel):return svc.cancel_owned_order(r.order_id,r.confirmation)
 
 @app.get("/api/reconciliation",dependencies=[Depends(authorized)])
@@ -171,7 +187,7 @@ def reconciliation():return svc.reconciliation()
 advisory_lock=threading.Lock()
 @app.get("/api/advisories",dependencies=[Depends(authorized)])
 def advisories():return svc.advisories()
-@app.post("/api/advisory-scan",dependencies=[Depends(authorized)])
+@app.post("/api/advisory-scan",dependencies=[Depends(operator)])
 def advisory_scan():
     if not advisory_lock.acquire(False):raise Gate("advisory scan already running")
     try:
@@ -184,7 +200,7 @@ class Backtest(BaseModel):
     symbol:str=Field(min_length=1,max_length=6)
     period:int=Field(default=20,ge=2,le=50)
     cost_bps:float=Field(default=5,ge=0,le=100)
-@app.post("/api/backtest",dependencies=[Depends(authorized)])
+@app.post("/api/backtest",dependencies=[Depends(operator)])
 def historical_test(r:Backtest):return svc.backtest_symbol(r.symbol.upper(),r.period,r.cost_bps)
 
 @app.get("/api/ibkr",dependencies=[Depends(authorized)])
