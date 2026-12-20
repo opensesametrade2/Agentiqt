@@ -39,6 +39,12 @@ jobs:
       - name: Byte-compile production sources
         run: python -m compileall -q agentiqt
 
+      # web/errors.js + web/app.js are plain browser scripts; this drives them
+      # with a fake DOM (no browser, no network) so a UI error-message
+      # regression fails CI and is not only caught by eye.
+      - name: UI error-message tests (node)
+        run: node --test tests/web/errors.test.mjs
+
   wiring:
     # A module can be fully tested and still never be reached by the running
     # app. Fail CI when a production module is not imported from the ASGI
