@@ -86,3 +86,120 @@ class ApiLock(unittest.TestCase):
                     self.assertEqual(r.status_code,409,path);self.assertIn(LOCK,r.json()["detail"],path)
                 self.assertTrue(c.get("/api/status",headers=h).json()["observation_only"])
                 self.assertEqual(c.post("/api/kill",headers=h,json={"enabled":True}).status_code,200)
+
+def order(i,ts):return {"id":"o%d"%i,"submitted_at":ts,"status":"new"}
+class OrderListCompleteness(unittest.TestCase):
+    """A16: the open/all order list is complete or the read fails; arming never sees a truncated list."""
+    def setUp(self):
+        env=patch.dict(os.environ,{"BROKER_MODE":"paper","ALPACA_BROKER_KEY":"k","ALPACA_BROKER_SECRET":"s"});env.start();self.addCleanup(env.stop)
+        self.pages=[];self.calls=[]
+        def fake(base,path,params=None,*a,**kw):
+            self.calls.append(dict(params or {}));return self.pages.pop(0)
+        w=patch.object(providers,"request",side_effect=fake);w.start();self.addCleanup(w.stop)
+        self.a=Alpaca();self.a.ORDER_PAGE=3;self.a.ORDER_PAGES=3
+    def test_short_page_is_complete(self):
+        self.pages=[[order(1,"t1"),order(2,"t2")]]
+        self.assertEqual([o["id"] for o in self.a.orders("open")],["o1","o2"])
+        self.assertEqual(self.calls,[{"status":"open","limit":3,"direction":"asc"}])
+    def test_full_pages_are_walked_to_the_end(self):
+        self.pages=[[order(1,"t1"),order(2,"t2"),order(3,"t3")],[order(3,"t3"),order(4,"t4")]]
+        self.assertEqual([o["id"] for o in self.a.orders("all")],["o1","o2","o3","o4"])
+        self.assertEqual(self.calls[1]["after"],"t3")
+    def test_page_cap_fails_closed(self):
+        self.pages=[[order(i*3+1,"a%d"%i),order(i*3+2,"b%d"%i),order(i*3+3,"c%d"%i)] for i in range(3)]
+        with self.assertRaisesRegex(ProviderError,"orders_list_incomplete"):self.a.orders("open")
+    def test_unwalkable_page_fails_closed(self):
+        self.pages=[[order(1,"t"),order(2,"t"),order(3,"t")]]
+        with self.assertRaisesRegex(ProviderError,"orders_list_incomplete"):self.a.orders("open")
+    def test_malformed_list_fails_closed(self):
+        for bad in ({"orders":[]},[{"submitted_at":"t"}],["x"]):
+            self.pages=[bad]
+            with self.assertRaisesRegex(ProviderError,"orders_shape"):self.a.orders("open")
+
+class IncompleteListNeverArms(ServiceFixture):
+    def test_recovery_exit_and_preview_refuse_when_the_list_cannot_be_read_completely(self):
+        def incomplete(*a):raise ProviderError("orders_list_incomplete")
+        self.f.orders=incomplete
+        with self.assertRaisesRegex(ProviderError,"incomplete"):self.s.set_recovery(False)
+        self.assertTrue(self.s.get("recovery_mode"))
+        self.arm()
+        with self.assertRaisesRegex(ProviderError,"incomplete"):self.s.preview(S,1,"buy")
+        self.assertEqual(self.f.submitted,[])
+
+class AckIdentity(ServiceFixture):
+    """A15: an ack is recorded only when it describes our order; otherwise the ticket stays locked as unknown."""
+    def ack(self,**change):
+        real=Fake.submit
+        def submit(o):
+            r=real(self.f,o);r.update(change);return {k:v for k,v in r.items() if v is not None}
+        self.f.submit=submit
+    def confirm(self):
+        self.arm();p=self.s.preview(S,1,"buy");return p,self.s.confirm(p["id"],"SUBMIT PAPER")
+    def test_matching_ack_is_recorded_with_the_brokers_own_client_id(self):
+        p,r=self.confirm()
+        self.assertEqual(r["state"],"broker_acknowledged")
+        rec=self.s.reconciliation()[0]
+        self.assertEqual(rec["broker"]["client_order_id"],p["id"]);self.assertEqual(rec["broker"]["qty"],"1")
+    def test_each_wrong_field_blocks_the_record(self):
+        for field,value in (("client_order_id","aiqt-other"),("symbol","AAPL270115P00200000"),("side","sell"),("qty","2"),("account_id","someone-else"),("client_order_id",None),("qty",None)):
+            with self.subTest(field=field,value=value):
+                self.setUp();self.ack(**{field:value})
+                p,r=self.confirm()
+                self.assertEqual(r["state"],"unknown")
+                self.assertEqual(self.s.reconciliation(),[])
+                self.assertIn(("order_ack_mismatch",p["id"]+" "+("account" if field=="account_id" else field)),[(e["kind"],e["detail"]) for e in self.s.events()])
+                with self.assertRaisesRegex(Gate,"unresolved"):self.s.preview(S,1,"buy")
+                self.assertEqual(len(self.f.submitted),1)
+    def test_pinned_account_on_the_ack_is_accepted(self):
+        self.ack(account_id="paper-1");self.assertEqual(self.confirm()[1]["state"],"broker_acknowledged")
+    def test_reconcile_checks_quantity_and_fill(self):
+        self.f.fails=True;p,r=self.confirm();self.assertEqual(r["state"],"unknown")
+        good=self.f.by_client_id
+        self.f.by_client_id=lambda cid:{**good(cid),"qty":"2"}
+        with self.assertRaisesRegex(Gate,"quantity mismatch"):self.s.reconcile(p["id"])
+        self.f.by_client_id=lambda cid:{**good(cid),"filled_qty":"3"}
+        with self.assertRaisesRegex(Gate,"fill exceeds"):self.s.reconcile(p["id"])
+        with self.assertRaisesRegex(Gate,"unresolved"):self.s.preview(S,1,"buy")
+    def test_unknown_and_submitting_block_across_restart(self):
+        self.f.fails=True;p,_=self.confirm()
+        for state in ("unknown","submitting"):
+            with self.s.conn() as c:c.execute("update tickets set state=? where id=?",(state,p["id"]))
+            s2=Service(self.f,self.s.db);s2.scan()
+            with self.assertRaisesRegex(Gate,"unresolved tickets"):s2.set_recovery(False)
+            s2.set("recovery_mode",False);s2.set("kill",False)
+            with self.assertRaisesRegex(Gate,"unresolved"):s2.preview(S,1,"buy")
+        self.assertEqual(len(self.f.submitted),1)
+    def test_order_history_is_append_only(self):
+        p,_=self.confirm()
+        self.s.reconcile(p["id"]);self.s.reconcile(p["id"])          # same broker snapshot twice
+        good=self.f.by_client_id
+        self.f.by_client_id=lambda cid:{**good(cid),"status":"canceled","filled_qty":"0"}
+        self.s.reconcile(p["id"])
+        rec=self.s.reconciliation()[0]
+        self.assertEqual([h["broker"]["status"] for h in rec["history"]],["accepted","filled","canceled"])
+        self.assertEqual(rec["broker"]["status"],"canceled")
+
+class ConfirmRevalidation(ServiceFixture):
+    """A15: the order-time check re-reads the feed with the scan's own gates."""
+    def expect(self,pattern):
+        self.arm()
+        with self.assertRaisesRegex(Gate,pattern):self.s.preview(S,1,"buy")
+        self.assertEqual(self.f.submitted,[])
+    def test_baseline_passes(self):
+        self.arm();self.assertEqual(self.s.preview(S,1,"buy")["symbol"],S)
+    def test_delta_sign(self):
+        snap=self.f.quote(S);snap["greeks"]={"delta":-.5};self.f.quote=lambda s:snap;self.expect("delta sign")
+    def test_missing_iv(self):
+        snap=self.f.quote(S);snap["impliedVolatility"]=0;self.f.quote=lambda s:snap;self.expect("implied volatility")
+    def test_open_interest_date(self):
+        meta=self.f.contract(S)
+        for bad in ("2026-12-01","2026-12-18",None,"junk"):
+            m=dict(meta);m["open_interest_date"]=bad;self.f.contract=lambda s,m=m:m;self.expect("open interest date")
+    def test_underlying_stale(self):
+        from datetime import timedelta
+        self.f.stock_quote=lambda s:{"bp":199,"ap":201,"t":(T-timedelta(seconds=16)).isoformat()};self.expect("underlying quote stale")
+    def test_altered_preview_price_is_refused_at_confirm(self):
+        self.arm();p=self.s.preview(S,1,"buy")
+        snap=self.f.quote(S);snap["latestQuote"]={"bp":2.2,"ap":2.25,"t":T.isoformat()};self.f.quote=lambda s:snap
+        with self.assertRaisesRegex(Gate,"price moved"):self.s.confirm(p["id"],"SUBMIT PAPER")
+        self.assertEqual(self.f.submitted,[])

@@ -13,6 +13,7 @@ class Institutional:
             CREATE TABLE IF NOT EXISTS advisory_events(id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox(event_id TEXT NOT NULL,channel TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,at TEXT NOT NULL,PRIMARY KEY(event_id,channel));
             CREATE TABLE IF NOT EXISTS broker_reconciliation(ticket_id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS broker_order_history(id INTEGER PRIMARY KEY,ticket_id TEXT NOT NULL,data TEXT NOT NULL,at TEXT NOT NULL);
             UPDATE outbox SET state='delivery_unknown' WHERE state='sending';
             PRAGMA user_version=4;
             """)
@@ -105,9 +106,17 @@ class Institutional:
             return {"state":"cancel_requested","client_order_id":cid,"terminal":False}
     def record_reconciliation(self,cid,order):
         sanitized={k:order.get(k) for k in ("id","client_order_id","status","symbol","side","qty","filled_qty","filled_avg_price","filled_at")}
-        with self.conn() as c:c.execute("INSERT INTO broker_reconciliation VALUES(?,?,?) ON CONFLICT(ticket_id) DO UPDATE SET data=excluded.data,at=excluded.at",(cid,json.dumps(sanitized),iso()))
+        raw=json.dumps(sanitized)
+        with self.conn() as c:
+            # Append-only lifecycle: every DISTINCT broker snapshot is kept; the upsert below is only the latest view.
+            last=c.execute("SELECT data FROM broker_order_history WHERE ticket_id=? ORDER BY id DESC LIMIT 1",(cid,)).fetchone()
+            if not last or last[0]!=raw:c.execute("INSERT INTO broker_order_history(ticket_id,data,at) VALUES(?,?,?)",(cid,raw,iso()))
+            c.execute("INSERT INTO broker_reconciliation VALUES(?,?,?) ON CONFLICT(ticket_id) DO UPDATE SET data=excluded.data,at=excluded.at",(cid,raw,iso()))
     def reconciliation(self):
-        with self.conn() as c:return [{"ticket_id":r[0],"broker":json.loads(r[1]),"at":r[2]} for r in c.execute("SELECT ticket_id,data,at FROM broker_reconciliation ORDER BY at DESC LIMIT 100")]
+        with self.conn() as c:
+            history={}
+            for tid,data,at in c.execute("SELECT ticket_id,data,at FROM broker_order_history ORDER BY id"):history.setdefault(tid,[]).append({"broker":json.loads(data),"at":at})
+            return [{"ticket_id":r[0],"broker":json.loads(r[1]),"at":r[2],"history":history.get(r[0],[])} for r in c.execute("SELECT ticket_id,data,at FROM broker_reconciliation ORDER BY at DESC LIMIT 100")]
     def strategy_bars(self,symbol,days=120):
         from .service import Gate
         if symbol not in self.watch:raise Gate("symbol must be in configured universe")

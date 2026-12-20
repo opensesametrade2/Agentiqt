@@ -28,8 +28,9 @@ class Fake:
     def submit(self,o):
         self.submitted.append(o)
         if self.fails:raise ProviderError("provider_transport_or_json_error")
-        return {"id":"order-id","status":"accepted","filled_qty":"0"}
-    def by_client_id(self,cid):return {"client_order_id":cid,"symbol":S,"side":"buy","id":"order-id","status":"filled","filled_qty":"1"}
+        # A real broker ack echoes the order; the service now verifies that echo (REV004 audit).
+        return {"id":"order-id","status":"accepted","filled_qty":"0","client_order_id":o["client_order_id"],"symbol":o["symbol"],"side":o["side"],"qty":o["qty"]}
+    def by_client_id(self,cid):return {"client_order_id":cid,"symbol":S,"side":"buy","qty":"1","id":"order-id","status":"filled","filled_qty":"1"}
 class Core(unittest.TestCase):
     def test_quote(self):
         self.assertTrue(fresh_quote(quote(),T))
@@ -122,7 +123,7 @@ class PaperAuto(ServiceFixture):
         self.arm()
         with patch.dict(os.environ,{"ENABLE_PAPER_AUTOPILOT":"I_ACCEPT_PAPER_AUTOMATION"}):
             self.s.auto_tick();cid=self.s.get("auto_position")["pending_id"]
-            self.f.by_client_id=lambda c:{"client_order_id":c,"symbol":S,"side":"buy","id":"order-id","status":"filled","filled_qty":"1","filled_avg_price":"3","filled_at":T.isoformat()}
+            self.f.by_client_id=lambda c:{"client_order_id":c,"symbol":S,"side":"buy","qty":"1","id":"order-id","status":"filled","filled_qty":"1","filled_avg_price":"3","filled_at":T.isoformat()}
             self.f.positions=lambda:[{"symbol":S,"side":"long","qty":"1"}]
             self.s.auto_tick()
             self.assertEqual(len(self.f.submitted),2)

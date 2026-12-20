@@ -51,7 +51,25 @@ class Alpaca:
     def clock(self): return self.broker("/v2/clock")
     def account(self): return self.broker("/v2/account")
     def positions(self): return self.broker("/v2/positions")
-    def orders(self,status="open"): return self.broker("/v2/orders",{"status":status,"limit":100})
+    ORDER_PAGE=500;ORDER_PAGES=20
+    def orders(self,status="open"):
+        """Complete list or ProviderError: never a silently truncated one (REV004 audit, order-read completeness).
+        Alpaca has no page token for orders; pages walk forward on submitted_at."""
+        out={};after=None
+        for _ in range(self.ORDER_PAGES):
+            p={"status":status,"limit":self.ORDER_PAGE,"direction":"asc"}
+            if after:p["after"]=after
+            page=self.broker("/v2/orders",p)
+            if not isinstance(page,list):raise ProviderError("orders_shape")
+            for o in page:
+                if not isinstance(o,dict) or not o.get("id"):raise ProviderError("orders_shape")
+                out[o["id"]]=o
+            if len(page)<self.ORDER_PAGE:return list(out.values())
+            first,last=page[0].get("submitted_at"),page[-1].get("submitted_at")
+            # A full page whose rows share one timestamp cannot be walked past without losing rows.
+            if not last or first==last:raise ProviderError("orders_list_incomplete")
+            after=last
+        raise ProviderError("orders_list_incomplete")
     def contract(self,s): return self.broker("/v2/options/contracts/"+urllib.parse.quote(s,safe=""))
     def quote(self,s): return self.market("/v1beta1/options/snapshots",{"symbols":s,"feed":"opra"})["snapshots"][s]
     def stock_quote(self,s): return self.market("/v2/stocks/quotes/latest",{"symbols":s,"feed":self.stock_feed})["quotes"][s]

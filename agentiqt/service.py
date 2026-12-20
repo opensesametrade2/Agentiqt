@@ -211,6 +211,15 @@ class Service(Institutional,Ledger):
             if not i or not i["actionable"]:raise Gate("no recent fully qualified scan")
             latest=self.api.quote(symbol); ds=number((latest.get("greeks") or {}).get("delta")); oi=number(meta.get("open_interest"))
             if ds is None or not self.limits["delta_min"]<=abs(ds)<=self.limits["delta_max"] or oi is None or oi<self.limits["oi"]:raise Gate("contract qualification changed")
+            # Same gates as the scan's qualification, re-read from the current feed (REV004 audit): signed delta,
+            # open-interest date, positive IV and a fresh underlying quote. No threshold differs from core.qualify.
+            if (cp=="C" and ds<=0) or (cp=="P" and ds>=0):raise Gate("contract qualification changed: delta sign")
+            iv=number(latest.get("impliedVolatility"))
+            if iv is None or iv<=0:raise Gate("contract qualification changed: implied volatility")
+            try:oiage=(now().astimezone(ET).date()-datetime.fromisoformat(meta["open_interest_date"]).date()).days
+            except (KeyError,ValueError,TypeError):oiage=None
+            if oiage is None or not 0<=oiage<=5:raise Gate("contract qualification changed: open interest date")
+            if not fresh_quote(self.api.stock_quote(root),now()):raise Gate("underlying quote stale")
             if not fresh_quote(latest.get("latestQuote") or {},now()) or spread(latest["latestQuote"])>self.limits["spread"]:raise Gate("latest quote invalid")
             if float(latest["latestQuote"]["ap"])>float(q["ap"]):raise Gate("ask moved; retry preview")
             dte=(expiry-now().astimezone(ET).date()).days
@@ -255,16 +264,30 @@ class Service(Institutional,Ledger):
                      "time_in_force":"day","position_intent":"buy_to_open" if o["side"]=="buy" else "sell_to_close","client_order_id":cid}
             try:
                 response=self.api.submit(payload)
-                if not response.get("id"):raise ProviderError("missing_broker_order_id")
+                if not isinstance(response,dict) or not response.get("id"):raise ProviderError("missing_broker_order_id")
+                # The ack must describe THIS order; an id alone proves nothing about what the broker accepted.
+                problem=self.ack_mismatch(o,cid,response)
+                if problem:
+                    self.event("order_ack_mismatch",cid+" "+problem);raise ProviderError("broker_ack_identity_mismatch")
                 state="broker_acknowledged"
             except ExecutionDisabled:
                 # The adapter refused before any network call: provably nothing reached the broker.
                 state="blocked_observation_only";response={"status":"not sent; observation-only mode"}
             except (ProviderError,ValueError,TypeError,KeyError):state="unknown";response={"status":"unknown; reconcile by client order ID"}
             with self.conn() as c:c.execute("update tickets set state=? where id=?",(state,cid))
-            if state=="broker_acknowledged":self.record_reconciliation(cid,{**response,"client_order_id":cid})
+            if state=="broker_acknowledged":self.record_reconciliation(cid,response)
             self.event("order",cid+" "+state)
             return {"client_order_id":cid,"state":state,"broker_status":response.get("status"),"broker_order_id":response.get("id"),"filled_qty":response.get("filled_qty")}
+    @staticmethod
+    def ack_mismatch(ticket,cid,order):
+        """First field of a broker order that does not match our ticket, or None."""
+        if order.get("client_order_id")!=cid:return "client_order_id"
+        if order.get("symbol")!=ticket["symbol"]:return "symbol"
+        if order.get("side")!=ticket["side"]:return "side"
+        if number(order.get("qty"))!=ticket["qty"]:return "qty"
+        account=order.get("account_id")   # not on every broker payload; when present it must be the pinned account
+        if account is not None and account!=ticket["account_id"]:return "account"
+        return None
     def reconcile(self,cid):
         with self.lock:
             with self.conn() as c:r=c.execute("select state,data from tickets where id=?",(cid,)).fetchone()
@@ -274,6 +297,9 @@ class Service(Institutional,Ledger):
             order=self.api.by_client_id(cid)
             if order.get("symbol")!=ticket["symbol"] or order.get("side")!=ticket["side"]:raise Gate("reconciliation order mismatch")
             if order.get("client_order_id")!=cid or not order.get("id"):raise Gate("reconciliation mismatch")
+            if number(order.get("qty"))!=ticket["qty"]:raise Gate("reconciliation quantity mismatch")
+            filled=number(order.get("filled_qty"))
+            if filled is not None and not 0<=filled<=ticket["qty"]:raise Gate("reconciliation fill exceeds order")
             with self.conn() as c:c.execute("update tickets set state='broker_acknowledged' where id=?",(cid,))
             self.record_reconciliation(cid,order)
             self.event("reconcile",cid+" "+str(order.get("status")))
