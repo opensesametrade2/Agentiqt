@@ -1,6 +1,9 @@
 """Server-side adapters. Fixed API origins, no secrets in logs, no auto retry of writes."""
 import json, os, urllib.request, urllib.parse, urllib.error
 class ProviderError(RuntimeError): pass
+def _failed(message,http_status=None,kind=None):
+    e=ProviderError(message);e.http_status=http_status;e.kind=kind
+    return e
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*a,**kw): return None
 OPENER=urllib.request.build_opener(NoRedirect)
@@ -17,8 +20,12 @@ def request(base,path,params=None,headers=None,body=None,method=None,timeout=20)
             payload=r.read(10_000_001)
             if len(payload)>10_000_000: raise ProviderError("provider_response_too_large")
             return json.loads(payload) if payload else {}
-    except urllib.error.HTTPError as e: raise ProviderError(f"provider_http_{e.code}") from None
-    except (OSError,ValueError) as e: raise ProviderError("provider_transport_or_json_error") from None
+    except urllib.error.HTTPError as e: raise _failed(f"provider_http_{e.code}",http_status=e.code) from None
+    except (OSError,ValueError) as e:
+        # Same message as before (callers and logs rely on it); the cause is kept as a fixed word
+        # so a delivery ledger can tell a timeout from a refused connection from a bad body.
+        timed_out=isinstance(e,TimeoutError) or isinstance(getattr(e,"reason",None),TimeoutError)
+        raise _failed("provider_transport_or_json_error",kind="timeout" if timed_out else "malformed_body" if isinstance(e,ValueError) else "transport") from None
 def secrets(prefix):
     a,b=os.getenv(prefix+"_KEY",""),os.getenv(prefix+"_SECRET","")
     if not a or not b: raise ProviderError(prefix.lower()+"_not_configured")

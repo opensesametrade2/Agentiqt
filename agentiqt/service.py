@@ -5,7 +5,8 @@ from .core import *
 from .providers import Alpaca, ProviderError, news, analysis, discord
 class Gate(RuntimeError): pass
 from .institutional import Institutional
-class Service(Institutional):
+from .ledger import Ledger
+class Service(Institutional,Ledger):
     def __init__(self,provider=None,db=None):
         self.api=provider or Alpaca()
         self.db=db or os.getenv("DB_FILE","/data/agentiqt.sqlite3")
@@ -23,6 +24,7 @@ class Service(Institutional):
             """)
         self.set("kill",True) # deliberate fail-closed restart
         self.init_institutional()
+        self.init_ledger()
     def conn(self):
         c=sqlite3.connect(self.db,timeout=20);c.execute("PRAGMA journal_mode=WAL");return c
     def get(self,k,default=None):
@@ -125,15 +127,13 @@ class Service(Institutional):
             if not i["actionable"]:continue
             if not rth(self.api.clock(),now()):break
             k=day+":"+i["symbol"]
-            with self.conn() as c:
-                cur=c.execute("insert or ignore into alerts values(?,?,?)",(k,"sending",iso()))
-                if cur.rowcount!=1:continue
+            # One logical alert per day per contract: an existing row in ANY state is never sent again.
+            if not self.alert_begin(k):continue
             try:
                 receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | NOT a buy/sell instruction; direction/identity unknown.")
-                state="delivered" if receipt.get("id") else "delivery_unknown_no_auto_retry"
-            except ProviderError:state="delivery_unknown_no_auto_retry"
-            with self.conn() as c:c.execute("update alerts set state=? where k=?",(state,k))
-            self.event("alert",k+" "+state)
+                state,why=self.alert_resolve(k,receipt=receipt)
+            except ProviderError as e:state,why=self.alert_resolve(k,error=e)
+            self.event("alert",k+" "+state+(" "+why if why else ""))
     def status(self):
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
            "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,
