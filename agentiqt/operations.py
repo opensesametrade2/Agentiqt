@@ -2,7 +2,7 @@
 import os, json, hashlib, hmac, urllib.parse
 from datetime import timedelta
 from .core import now, iso, parse, number
-from .providers import ProviderError, request, discord
+from .providers import ProviderError, request, discord, observed
 
 CHANNELS=("discord","android","alerthubpro","orderiqt")
 class Receipt(str):
@@ -10,6 +10,9 @@ class Receipt(str):
     stays None unless the receiver reports one: acceptance is never presented as device delivery."""
     device=None
 def relay(channel,event):
+    if channel=="discord":return _relay(channel,event)          # discord() records its own outcome
+    return observed(channel,lambda:_relay(channel,event))
+def _relay(channel,event):
     if channel=="discord":
         receipt=discord(f"AgentIQT ADVISORY | {event['symbol']} {event['side']} | completed daily bar {event['bar_date']} | no execution authority","advisory")
         if not isinstance(receipt,dict) or not receipt.get("id"): raise ProviderError("discord_receipt_missing")
@@ -37,7 +40,8 @@ def relay(channel,event):
 def event_id(symbol,side,date,period):
     return hashlib.sha256(f"daily_sma_cross|{symbol}|{side}|{date}|{period}".encode()).hexdigest()
 
-def ibkr_snapshot():
+def ibkr_snapshot():return observed("ibkr",_ibkr_snapshot)
+def _ibkr_snapshot():
     url=urllib.parse.urlsplit(os.getenv("IBKR_READONLY_RELAY_URL",""))
     secret=os.getenv("IBKR_READONLY_RELAY_SECRET","")
     if url.scheme!="https" or not url.hostname or url.username or url.password or url.query or url.fragment or len(secret)<32:

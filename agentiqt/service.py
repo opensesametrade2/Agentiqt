@@ -2,7 +2,7 @@ import os, json, sqlite3, threading, uuid, time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
-from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes
+from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes, provider_states
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category, config_version
@@ -141,7 +141,7 @@ class Service(Institutional,Ledger):
     def dossier(self,symbol):
         i=self.find(symbol)
         if not i:raise Gate("contract not in latest scan")
-        try: n=news(i["ticker"]);ns="available"
+        try: n=news(i["ticker"]);ns=self.news_state(n)
         except ProviderError:n=[];ns="unavailable"
         try:
             b=self.api.stock_bars(i["ticker"],iso(now()-timedelta(days=40)),iso());closes=[number(x.get("c")) for x in b if parse(x["t"]).date()<now().astimezone(ET).date()];closes=[x for x in closes if x is not None and x>0]
@@ -149,18 +149,53 @@ class Service(Institutional,Ledger):
         except (ProviderError,KeyError,TypeError,ValueError):technical={"status":"unavailable"}
         evidence={"contract_observations":i,"news":n,"news_status":ns,"technical":technical}
         roles={"SCOUT":"technical trend and price context","FLOW":"relative option volume and liquidity","ATLAS":"news, sources and uncertainty","GUARD":"spread, max loss, quote freshness and other risks"}
+        try:self.ai_reserve(len(roles));ai_allowed=True
+        except Gate:ai_allowed=False
         def run(item):
             role,focus=item
+            if not ai_allowed:return role,{"state":"unavailable","text":"ai_daily_call_limit_reached"}
             try:return role,{"state":"complete","text":analysis(role,{"focus":focus,**evidence})}
             except ProviderError as e:return role,{"state":"unavailable","text":str(e)}
         with ThreadPoolExecutor(max_workers=4) as ex: agents=dict(ex.map(run,roles.items()))
         result={"evidence":evidence,"agents":agents,"at":iso(),"execution_authority":False}
         self.set("research:"+symbol,result);self.event("research",symbol)
         return result
+    @staticmethod
+    def news_state(items):
+        """available | stale | empty. Each item is labelled with its age; an unreadable timestamp counts as stale.
+        The provider does not state a timezone for publishedDate: it is read as UTC and labelled so."""
+        try:limit=float(os.getenv("NEWS_STALE_HOURS","72"))
+        except ValueError:limit=72.0
+        if not 1<=limit<=720:limit=72.0
+        fresh=0
+        for x in items:
+            try:
+                published=parse(x["publishedDate"])
+                if published.tzinfo is None:published=published.replace(tzinfo=UTC)
+                age=(now()-published).total_seconds()/3600
+                x["age_hours"]=round(age,1);x["stale"]=not -1<=age<=limit
+            except (KeyError,ValueError,TypeError):x["age_hours"]=None;x["stale"]=True
+            x["timezone_assumed"]="UTC";fresh+=not x["stale"]
+        return "empty" if not items else "available" if fresh else "stale"
+    @staticmethod
+    def ai_limit():
+        try:v=int(os.getenv("AI_DAILY_CALL_LIMIT","200"))
+        except ValueError:v=200
+        return v if 0<=v<=5000 else 200
+    def ai_usage(self):
+        day=now().astimezone(ET).date().isoformat();used=self.get("ai_calls") or {}
+        return {"day":day,"calls":used.get("count",0) if used.get("day")==day else 0,"limit":self.ai_limit()}
+    def ai_reserve(self,calls):
+        """Cost control: paid model calls per ET day are capped; the reservation is durable across restarts."""
+        with self.lock:
+            u=self.ai_usage()
+            if u["calls"]+calls>u["limit"]:raise Gate("AI daily call limit reached")
+            self.set("ai_calls",{"day":u["day"],"count":u["calls"]+calls})
     def ask(self,symbol,question):
         dossier=self.get("research:"+symbol)
         if not dossier:raise Gate("Run four-agent research first")
         if not 1<=len(question)<=1000:raise Gate("Question must be 1–1000 characters")
+        self.ai_reserve(1)
         return {"text":analysis("trade explanation assistant",{"question":question,"dossier":dossier}),"at":iso(),"execution_authority":False}
     def publish_recheck(self,idea):
         """Requalify at the moment of sending: the scan's verdict can be up to a cycle old (REV004 audit).
@@ -200,7 +235,8 @@ class Service(Institutional,Ledger):
         finally:self.set("last_publish",summary)
     def status(self):
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
-           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"options":"opra"},
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"stock_consolidated":getattr(self.api,"stock_feed",None)=="sip","options":"opra"},
+           "providers":provider_states(),"ai_usage":self.ai_usage(),
            "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
            "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
