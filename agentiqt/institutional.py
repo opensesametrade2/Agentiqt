@@ -49,7 +49,7 @@ class Institutional:
         return {"revision":"REV004","scan_enabled":scan_enabled,"scan_heartbeat":heartbeat,"scan_heartbeat_age_seconds":age,
             "scan_loop_stale":scan_enabled and (age is None or age>max(3*interval,600)),
             "auto_heartbeat":self.get("auto_heartbeat"),"recovery_mode":self.get("recovery_mode",True),
-            "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started")}
+            "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started"),"scanner":self.scanner_state()}
     def set_recovery(self,enabled):
         from .service import Gate
         with self.lock:

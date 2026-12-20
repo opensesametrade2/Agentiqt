@@ -5,7 +5,7 @@ from .core import *
 from .providers import Alpaca, ProviderError, news, analysis, discord
 class Gate(RuntimeError): pass
 from .institutional import Institutional
-from .ledger import Ledger
+from .ledger import Ledger, scan_error_category
 class Service(Institutional,Ledger):
     def __init__(self,provider=None,db=None):
         self.api=provider or Alpaca()
@@ -47,27 +47,49 @@ class Service(Institutional,Ledger):
         return next((x for x in self.list() if x["symbol"]==s),None)
     def scan(self):
         if not self.scan_lock.acquire(blocking=False):raise Gate("scan already running")
+        cycle=None
         try:
             self.set("scan_heartbeat",iso());self.set("scan_state","running")
+            cycle=self.cycle_begin(len(self.watch))
             if not rth(self.api.clock(),now()):
-                self.set("scan_state","outside_session");return
+                # Errors shown in status always belong to the latest cycle; older ones stay in scan_cycles.
+                self.set("scan_errors",[]);self.set("scan_state","outside_session");self.cycle_end(cycle,"outside_session");return
             results=[];errors=[]
             for ticker in self.watch:
-                try: results.extend(self.scan_one(ticker))
-                except (ProviderError,ValueError,KeyError,TypeError,Gate) as e:errors.append({"ticker":ticker,"error":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"})
+                started=self.mono()
+                try:
+                    found=self.scan_one(ticker);results.extend(found)
+                    cycle.ticker_ok(ticker,found,int(round((self.mono()-started)*1000)))
+                except (ProviderError,ValueError,KeyError,TypeError,Gate) as e:
+                    category=cycle.ticker_failed(ticker,e,int(round((self.mono()-started)*1000)))
+                    errors.append({"ticker":ticker,"error":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload","category":category})
+                self.cycle_progress(cycle)
+            cycle.errors=errors
             with self.conn() as c:
                 c.execute("DELETE FROM ideas")
                 c.executemany("INSERT INTO ideas VALUES(?,?)",[(i["symbol"],json.dumps(i,allow_nan=False)) for i in results])
             self.set("scan_errors",errors);self.set("last_scan",iso())
             self.set("scan_state","partial" if errors else "complete")
+            self.cycle_end(cycle,"partial" if errors else "complete")
             self.event("scan",f"{len(results)} contracts evaluated; {len(errors)} ticker errors")
             if not errors and rth(self.api.clock(),now()):
                 self.publish_alerts()
         except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
-            self.set("scan_state","error");self.event("scan_error",str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload")
+            detail=str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"
+            self.set("scan_state","error");self.event("scan_error",detail)
+            if cycle and not cycle.closed:
+                # The failure belongs to THIS cycle: replace whatever the previous cycle left in status.
+                stamp=[{"ticker":"*","error":detail,"category":scan_error_category(e),"cycle":cycle.id}]
+                cycle.errors=cycle.errors+stamp;self.set("scan_errors",stamp);self.cycle_end(cycle,"error",detail)
         finally:
-            try:self.set("scan_heartbeat",iso())
-            finally:self.scan_lock.release()
+            try:
+                if cycle and not cycle.closed:
+                    # An exception type nobody expected: never leave the cycle (or the state) 'running'.
+                    stamp=[{"ticker":"*","error":"unexpected_error","category":"unexpected_error","cycle":cycle.id}]
+                    cycle.errors=cycle.errors+stamp;self.set("scan_errors",stamp);self.set("scan_state","error");self.cycle_end(cycle,"error","unexpected_error")
+            finally:
+                try:self.set("scan_heartbeat",iso())
+                finally:self.scan_lock.release()
     def scan_one(self,ticker):
         t=now();q=self.api.stock_quote(ticker)
         if not fresh_quote(q,now()):raise Gate("stale underlying quote")
