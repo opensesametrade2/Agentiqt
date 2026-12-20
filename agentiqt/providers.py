@@ -188,8 +188,9 @@ def _analysis(role,evidence):
 # DISCORD_WEBHOOK_URL is only the fallback, and the status page says which one a route resolved to.
 DISCORD_ROUTES={"flow":"DISCORD_WEBHOOK_URL_FLOW","advisory":"DISCORD_WEBHOOK_URL_ADVISORY"}
 def _discord_url(route):
-    name=DISCORD_ROUTES[route] if os.getenv(DISCORD_ROUTES[route]) else "DISCORD_WEBHOOK_URL"
-    raw=os.getenv(name,"");u=urllib.parse.urlsplit(raw)
+    dedicated=DISCORD_ROUTES[route]
+    name=dedicated if os.environ.get(dedicated) else "DISCORD_WEBHOOK_URL"
+    raw=os.environ.get(name,"");u=urllib.parse.urlsplit(raw)
     parts=u.path.split("/")
     ok=u.scheme=="https" and u.netloc=="discord.com" and u.path.startswith("/api/webhooks/") and not u.query and not u.fragment and len(parts)==5 and parts[3] and parts[4]
     return name,raw,(u if ok else None)
