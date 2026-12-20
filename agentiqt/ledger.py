@@ -43,19 +43,24 @@ def failure(error):
     return {"not_found":"webhook_not_found","not_configured":"route_not_configured"}.get(category,category),status
 def scan_error_category(error):
     """Why one ticker (or the whole cycle) failed, for the per-cycle accounting."""
-    if isinstance(error,ProviderError):return provider_category(error)[0]
+    if isinstance(error,ProviderError):
+        if str(error).endswith("_pagination_cap"):return "pagination_cap"   # coverage was cut short, not a transport fault
+        return provider_category(error)[0]
     if type(error).__name__=="Gate":return "stale_quote" if "stale" in str(error) else "gate"
     return "invalid_provider_payload"
 
 CYCLE_FIELDS=("id","state","started_at","progress_at","ended_at","duration_ms","configured","scanned","failed","skipped",
-              "contracts","qualified","rejections","provider","errors","error","next_due_at")
-CYCLE_JSON=("rejections","provider","errors")
+              "contracts","qualified","rejections","provider","errors","error","next_due_at","coverage")
+CYCLE_JSON=("rejections","provider","errors","coverage")
+def config_version(watch,limits):
+    """Identity of the universe + limits one cycle ran with."""
+    return hashlib.sha256(json.dumps([list(watch),dict(sorted(limits.items()))],allow_nan=False).encode()).hexdigest()[:16]
 class Cycle:
     """In-memory counters of ONE scan cycle; Ledger persists them."""
     def __init__(self,cycle_id,configured,started_mono):
         self.id=cycle_id;self.configured=configured;self.started_mono=started_mono
         self.scanned=0;self.failed=0;self.contracts=0;self.qualified=0;self.closed=False
-        self.rejections={};self.error_categories={};self.ticker_ms={};self.errors=[]
+        self.rejections={};self.error_categories={};self.ticker_ms={};self.errors=[];self.coverage={}
     def ticker_ok(self,ticker,ideas,ms):
         self.scanned+=1;self.ticker_ms[ticker]=ms
         if not ideas:self.rejections["no_shortlisted_contract"]=self.rejections.get("no_shortlisted_contract",0)+1
@@ -92,6 +97,7 @@ class Ledger:
                 ended_at TEXT,duration_ms INTEGER,configured INTEGER NOT NULL,scanned INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,
                 skipped INTEGER NOT NULL DEFAULT 0,contracts INTEGER NOT NULL DEFAULT 0,qualified INTEGER NOT NULL DEFAULT 0,rejections TEXT,provider TEXT,
                 errors TEXT,error TEXT,next_due_at TEXT)""")
+            if "coverage" not in {r[1] for r in c.execute("PRAGMA table_info(scan_cycles)")}:c.execute("ALTER TABLE scan_cycles ADD COLUMN coverage TEXT")
             # A cycle still 'running' at startup belongs to a process that is gone.
             c.execute("UPDATE scan_cycles SET state='interrupted',ended_at=?,error='process_restarted',skipped=configured-scanned-failed WHERE state='running'",(iso(now()),))
     # ---- scan cycle accounting (REV004 audit, P0 scanner reliability) ----
@@ -100,10 +106,36 @@ class Ledger:
     def scan_interval():return max(60,int(os.getenv("SCAN_INTERVAL_SECONDS","90")))
     @staticmethod
     def scan_enabled():return os.getenv("SCAN_ENABLED","true").lower()=="true"
-    def cycle_begin(self,configured):
-        cycle=Cycle(str(uuid.uuid4()),configured,self.mono());t=iso(now())
-        with self.conn() as c:c.execute("INSERT INTO scan_cycles(id,state,started_at,progress_at,configured) VALUES(?,?,?,?,?)",(cycle.id,"running",t,t,configured))
+    def cycle_begin(self,configured,coverage=None):
+        cycle=Cycle(str(uuid.uuid4()),configured,self.mono());t=iso(now());cycle.coverage=dict(coverage or {})
+        with self.conn() as c:c.execute("INSERT INTO scan_cycles(id,state,started_at,progress_at,configured,coverage) VALUES(?,?,?,?,?,?)",(cycle.id,"running",t,t,configured,json.dumps(cycle.coverage)))
         return cycle
+    @staticmethod
+    def scan_budget():
+        """Seconds one cycle may spend on tickers; 0 disables. Default 300: an idea is only actionable for 120 s."""
+        try:v=int(os.getenv("SCAN_BUDGET_SECONDS","300"))
+        except ValueError:v=300
+        return v if v==0 or 30<=v<=3600 else 300
+    @staticmethod
+    def scan_chunk():
+        """Symbols per cycle in rotating coverage; 0 = the whole universe every cycle."""
+        try:v=int(os.getenv("SCAN_CHUNK_SIZE","0"))
+        except ValueError:v=0
+        return v if 0<=v<=100 else 0
+    def scan_targets(self,watch,version):
+        """(symbols of this cycle, coverage record). Rotating mode walks the universe with a durable cursor."""
+        chunk=self.scan_chunk()
+        if not chunk or chunk>=len(watch):return list(watch),{"mode":"full","universe":len(watch),"config_version":version,"budget_seconds":self.scan_budget()}
+        cursor=self.get("scan_cursor") or {}
+        start=cursor.get("index",0) if cursor.get("version")==version else 0
+        start=start%len(watch)
+        targets=[watch[(start+i)%len(watch)] for i in range(chunk)]
+        return targets,{"mode":"rotating","universe":len(watch),"chunk_size":chunk,"cursor_start":start,"config_version":version,"budget_seconds":self.scan_budget()}
+    def scan_advance(self,watch,version,coverage,attempted):
+        if coverage["mode"]!="rotating":return
+        nxt=coverage["cursor_start"]+attempted
+        if nxt>=len(watch):self.set("last_full_rotation_at",iso(now()))
+        self.set("scan_cursor",{"version":version,"index":nxt%len(watch)})
     def cycle_progress(self,cycle):
         """After every ticker: lets health tell a scan that is moving from one that is stuck."""
         with self.conn() as c:c.execute("UPDATE scan_cycles SET progress_at=?,scanned=?,failed=?,contracts=?,qualified=? WHERE id=?",
@@ -115,11 +147,12 @@ class Ledger:
         due=iso(ended+timedelta(seconds=self.scan_interval())) if self.scan_enabled() else None
         skipped=max(0,cycle.configured-cycle.scanned-cycle.failed)
         with self.conn() as c:
-            c.execute("UPDATE scan_cycles SET state=?,progress_at=?,ended_at=?,duration_ms=?,scanned=?,failed=?,skipped=?,contracts=?,qualified=?,rejections=?,provider=?,errors=?,error=?,next_due_at=? WHERE id=?",
+            c.execute("UPDATE scan_cycles SET state=?,progress_at=?,ended_at=?,duration_ms=?,scanned=?,failed=?,skipped=?,contracts=?,qualified=?,rejections=?,provider=?,errors=?,error=?,next_due_at=?,coverage=? WHERE id=?",
                       (state,iso(ended),iso(ended),duration,cycle.scanned,cycle.failed,skipped,cycle.contracts,cycle.qualified,
                        json.dumps(dict(sorted(cycle.rejections.items()))),json.dumps(cycle.provider(duration,self.scan_interval())),
-                       json.dumps(cycle.errors),str(error)[:120] if error else None,due,cycle.id))
-        if state=="complete":self.set("last_complete_scan",iso(ended))
+                       json.dumps(cycle.errors),str(error)[:120] if error else None,due,json.dumps(cycle.coverage),cycle.id))
+        # Only a cycle that covered the WHOLE universe counts as a complete scan; a clean rotating chunk does not.
+        if state=="complete" and cycle.coverage.get("mode","full")=="full":self.set("last_complete_scan",iso(ended))
     def scan_cycles(self,limit=50):
         with self.conn() as c:rows=[dict(zip(CYCLE_FIELDS,r)) for r in c.execute("SELECT "+",".join(CYCLE_FIELDS)+" FROM scan_cycles ORDER BY started_at DESC,rowid DESC LIMIT ?",(max(1,min(200,int(limit))),))]
         for r in rows:
@@ -145,6 +178,8 @@ class Ledger:
         return {"state":state,"worker_alive":alive,"scan_in_progress":in_progress,"scan_stalled":stalled,"stall_after_seconds":budget,
                 "current_cycle":current and {k:current[k] for k in ("id","started_at","progress_at","configured","scanned","failed")},
                 "last_cycle":last,"last_successful_scan":good,"last_successful_scan_age_seconds":age(good),"next_due_at":due if enabled else None}
+    def alert_exists(self,key):
+        with self.conn() as c:return c.execute("SELECT 1 FROM alerts WHERE k=?",(key,)).fetchone() is not None
     def alert_begin(self,key,route=ROUTE_OBSERVED_ACTIVITY):
         """Reserve the one logical alert for this key. False = already recorded (any state): do not send."""
         t=iso(now())

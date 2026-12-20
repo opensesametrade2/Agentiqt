@@ -138,6 +138,21 @@ class Institutional:
         from .service import Gate
         try:return backtest(self.strategy_bars(symbol,120),period,cost)
         except ValueError as e:raise Gate(str(e))
+    def last_completed_session(self):
+        """Date of the most recent completed exchange session from the broker calendar (holidays and
+        long weekends included). None when the provider has no calendar: the caller keeps the old day-gap rule."""
+        from .service import Gate
+        calendar=getattr(self.api,"calendar",None)
+        if calendar is None:return None
+        today=now().astimezone(ET).date()
+        try:
+            rows=calendar(str(today-timedelta(days=14)),str(today))
+            dates=sorted(str(r["date"]) for r in rows if str(r["date"])<str(today))
+        except (ProviderError,KeyError,TypeError):dates=[]
+        if not dates:
+            self.set("advisory_status",{"state":"error","errors":[{"symbol":"*","reason":"exchange_calendar_unavailable"}],"at":iso()})
+            raise Gate("exchange calendar unavailable")
+        return dates[-1]
     def scan_advisory(self):
         """Only most recently completed session signals; one event per strategy/symbol/bar/side."""
         from .service import Gate
@@ -145,14 +160,19 @@ class Institutional:
         # strategy scan deliberately separate from the existing options scan; no mixed results.
         period=int(os.getenv("ADVISORY_SMA_PERIOD","20"))
         if not 2<=period<=50:raise Gate("invalid advisory period")
+        expected=self.last_completed_session()
         events=[];errors=[]
         for symbol in list(self.watch):
             try:
                 bars=self.strategy_bars(symbol)
                 if len(bars)<period+1:raise ValueError("insufficient completed daily bars")
                 # Weekend/holiday gaps allowed, but old feed data cannot be promoted as current.
-                age=(now().astimezone(ET).date()-parse(bars[-1]["date"]).date()).days
-                if not 1<=age<=4:raise ValueError("stale completed daily bar")
+                if expected:
+                    # Exchange-session aware: the newest completed bar must BE the last completed session.
+                    if bars[-1]["date"]!=expected:raise ValueError("stale completed daily bar")
+                else:
+                    age=(now().astimezone(ET).date()-parse(bars[-1]["date"]).date()).days
+                    if not 1<=age<=4:raise ValueError("stale completed daily bar")
                 ss=cross_signals(bars,period)
                 if not ss or ss[-1]["index"]!=len(bars)-1:continue
                 s=ss[-1]

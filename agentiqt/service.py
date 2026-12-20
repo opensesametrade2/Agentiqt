@@ -5,7 +5,7 @@ from .core import *
 from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes
 class Gate(RuntimeError): pass
 from .institutional import Institutional
-from .ledger import Ledger, scan_error_category
+from .ledger import Ledger, scan_error_category, config_version
 class Service(Institutional,Ledger):
     def __init__(self,provider=None,db=None):
         self.api=provider or Alpaca()
@@ -50,30 +50,49 @@ class Service(Institutional,Ledger):
         cycle=None
         try:
             self.set("scan_heartbeat",iso());self.set("scan_state","running")
-            cycle=self.cycle_begin(len(self.watch))
+            # One immutable view of universe and limits for the whole cycle (configure() is locked out meanwhile).
+            watch=tuple(self.watch);limits=dict(self.limits);version=config_version(watch,limits)
+            targets,coverage=self.scan_targets(watch,version)
+            cycle=self.cycle_begin(len(targets),coverage)
             if not rth(self.api.clock(),now()):
                 # Errors shown in status always belong to the latest cycle; older ones stay in scan_cycles.
                 self.set("scan_errors",[]);self.set("scan_state","outside_session");self.cycle_end(cycle,"outside_session");return
-            results=[];errors=[]
-            for ticker in self.watch:
+            results=[];errors=[];attempted=[];budget=coverage["budget_seconds"];over_budget=False
+            for ticker in targets:
                 started=self.mono()
+                if budget and started-cycle.started_mono>budget:over_budget=True;break
+                attempted.append(ticker)
                 try:
-                    found=self.scan_one(ticker);results.extend(found)
+                    found=self.scan_one(ticker,limits)
+                    for i in found:i["cycle_id"]=cycle.id;i["config_version"]=version
+                    results.extend(found)
                     cycle.ticker_ok(ticker,found,int(round((self.mono()-started)*1000)))
                 except (ProviderError,ValueError,KeyError,TypeError,Gate) as e:
                     category=cycle.ticker_failed(ticker,e,int(round((self.mono()-started)*1000)))
                     errors.append({"ticker":ticker,"error":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload","category":category})
                 self.cycle_progress(cycle)
+            if over_budget:
+                # Never report coverage that did not happen: the symbols not reached are named, the cycle is partial.
+                skipped=[t for t in targets if t not in attempted]
+                errors.append({"ticker":"*","error":"scan_budget_exceeded","category":"budget_exceeded","skipped":skipped})
+            cycle.coverage.update({"attempted":len(attempted),"budget_exceeded":over_budget,
+                                   "symbols":list(targets) if coverage["mode"]=="rotating" else None})
             cycle.errors=errors
             with self.conn() as c:
-                c.execute("DELETE FROM ideas")
-                c.executemany("INSERT INTO ideas VALUES(?,?)",[(i["symbol"],json.dumps(i,allow_nan=False)) for i in results])
+                if coverage["mode"]=="full" and not over_budget:c.execute("DELETE FROM ideas")
+                else:
+                    # Partial coverage: replace only what this cycle looked at (and drop symbols no longer configured).
+                    for symbol,raw in c.execute("SELECT symbol,data FROM ideas").fetchall():
+                        ticker=json.loads(raw).get("ticker")
+                        if ticker in attempted or ticker not in watch:c.execute("DELETE FROM ideas WHERE symbol=?",(symbol,))
+                c.executemany("INSERT OR REPLACE INTO ideas VALUES(?,?)",[(i["symbol"],json.dumps(i,allow_nan=False)) for i in results])
+            self.scan_advance(watch,version,coverage,len(attempted))
             self.set("scan_errors",errors);self.set("last_scan",iso())
             self.set("scan_state","partial" if errors else "complete")
             self.cycle_end(cycle,"partial" if errors else "complete")
             self.event("scan",f"{len(results)} contracts evaluated; {len(errors)} ticker errors")
             if not errors and rth(self.api.clock(),now()):
-                self.publish_alerts()
+                self.publish_alerts(cycle.id)
         except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
             detail=str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"
             self.set("scan_state","error");self.event("scan_error",detail)
@@ -90,19 +109,20 @@ class Service(Institutional,Ledger):
             finally:
                 try:self.set("scan_heartbeat",iso())
                 finally:self.scan_lock.release()
-    def scan_one(self,ticker):
+    def scan_one(self,ticker,limits=None):
+        limits=limits or self.limits
         t=now();q=self.api.stock_quote(ticker)
         if not fresh_quote(q,now()):raise Gate("stale underlying quote")
         spot=(float(q["ap"])+float(q["bp"]))/2
         day=t.astimezone(ET).date()
-        chain=self.api.chain(ticker,spot,day+timedelta(days=self.limits["dte_min"]),day+timedelta(days=self.limits["dte_max"]))
+        chain=self.api.chain(ticker,spot,day+timedelta(days=limits["dte_min"]),day+timedelta(days=limits["dte_max"]))
         ranked=[]
         for symbol,s in chain.items():
             try:root,expiry,cp,k=contract_parts(symbol)
             except ValueError:continue
             if root!=ticker:continue
             d=number((s.get("greeks") or {}).get("delta"))
-            if d is not None and self.limits["delta_min"]<=abs(d)<=self.limits["delta_max"]:
+            if d is not None and limits["delta_min"]<=abs(d)<=limits["delta_max"]:
                 ranked.append((abs(abs(d)-.5),symbol,cp))
         # bounded chain shortlist, not full-market coverage
         selected=[]
@@ -115,7 +135,7 @@ class Service(Institutional,Ledger):
             at=now()
             if not fresh_quote(uq,at):raise Gate("stale underlying quote during validation")
             stock=(float(uq["ap"])+float(uq["bp"]))/2
-            idea=qualify(s,snap,meta,bars.get(s,[]),stock,at,self.limits)
+            idea=qualify(s,snap,meta,bars.get(s,[]),stock,at,limits)
             idea["underlying_quote_at"]=uq["t"];out.append(idea)
         return out
     def dossier(self,symbol):
@@ -142,26 +162,51 @@ class Service(Institutional,Ledger):
         if not dossier:raise Gate("Run four-agent research first")
         if not 1<=len(question)<=1000:raise Gate("Question must be 1–1000 characters")
         return {"text":analysis("trade explanation assistant",{"question":question,"dossier":dossier}),"at":iso(),"execution_authority":False}
-    def publish_alerts(self):
+    def publish_recheck(self,idea):
+        """Requalify at the moment of sending: the scan's verdict can be up to a cycle old (REV004 audit).
+        Returns (reason or None, quote timestamp). Same bounds as the scan; nothing is relaxed."""
+        try:q=(self.api.quote(idea["symbol"]).get("latestQuote") or {})
+        except (ProviderError,KeyError,TypeError,AttributeError):return "quote_unavailable_at_publish",None
+        t=now()
+        age=(t-parse(idea["observed_at"])).total_seconds()
+        if age>120 or age<0:return "idea_aged_out",q.get("t")
+        if not fresh_quote(q,t,self.limits["quote_age"]):return "stale_quote_at_publish",q.get("t")
+        if spread(q)>self.limits["spread"]:return "spread_at_publish",q.get("t")
+        return None,q.get("t")
+    def publish_alerts(self,cycle_id=None):
         if os.getenv("DISCORD_ENABLED","false").lower()!="true":return
         day=now().astimezone(ET).date().isoformat()
-        for i in self.list()[:2]:
-            if not i["actionable"]:continue
-            if not rth(self.api.clock(),now()):break
-            k=day+":"+i["symbol"]
-            # One logical alert per day per contract: an existing row in ANY state is never sent again.
-            if not self.alert_begin(k):continue
-            try:
-                receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | NOT a buy/sell instruction; direction/identity unknown.")   # default route: flow
-                state,why=self.alert_resolve(k,receipt=receipt)
-            except ProviderError as e:state,why=self.alert_resolve(k,error=e)
-            self.event("alert",k+" "+state+(" "+why if why else ""))
+        # Routing policy (unchanged): the two best-ranked ideas of THIS scan are the only candidates, and a
+        # contract is announced once per day. Every candidate that is not sent gets a named reason below.
+        summary={"at":iso(),"cycle":cycle_id,"policy":"top_2_per_scan_once_per_contract_per_day","candidates":0,"sent":0,"suppressed":{}}
+        def suppress(reason):summary["suppressed"][reason]=summary["suppressed"].get(reason,0)+1
+        try:
+            for i in self.list()[:2]:
+                summary["candidates"]+=1
+                if not i["actionable"]:suppress("not_actionable");continue
+                if not rth(self.api.clock(),now()):suppress("outside_session");break
+                k=day+":"+i["symbol"]
+                if self.alert_exists(k):suppress("already_alerted_today");continue
+                reason,quote_at=self.publish_recheck(i)
+                if reason:suppress(reason);continue
+                # One logical alert per day per contract: an existing row in ANY state is never sent again.
+                if not self.alert_begin(k):suppress("already_alerted_today");continue
+                try:
+                    receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | quote {quote_at} | NOT a buy/sell instruction; direction/identity unknown.")   # default route: flow
+                    state,why=self.alert_resolve(k,receipt=receipt)
+                except ProviderError as e:state,why=self.alert_resolve(k,error=e)
+                summary["sent"]+=1
+                self.event("alert",k+" "+state+(" "+why if why else ""))
+        finally:self.set("last_publish",summary)
     def status(self):
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
-           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"options":"opra"},
            "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
            "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
+    def last_coverage(self):
+        last=next((c for c in self.scan_cycles(5) if c["state"]!="running"),None)
+        return last and {**(last["coverage"] or {}),"cycle":last["id"],"state":last["state"],"last_full_rotation_at":self.get("last_full_rotation_at")}
     def broker_view(self):
         a=self.api.account()
         return {"mode":self.api.mode,"account":{k:a.get(k) for k in ("status","equity","cash","buying_power","options_buying_power","options_trading_level","trading_blocked")},

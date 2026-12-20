@@ -70,6 +70,7 @@ class Alpaca:
             if not last or first==last:raise ProviderError("orders_list_incomplete")
             after=last
         raise ProviderError("orders_list_incomplete")
+    def calendar(self,start,end): return self.broker("/v2/calendar",{"start":start,"end":end})
     def contract(self,s): return self.broker("/v2/options/contracts/"+urllib.parse.quote(s,safe=""))
     def quote(self,s): return self.market("/v1beta1/options/snapshots",{"symbols":s,"feed":"opra"})["snapshots"][s]
     def stock_quote(self,s): return self.market("/v2/stocks/quotes/latest",{"symbols":s,"feed":self.stock_feed})["quotes"][s]
