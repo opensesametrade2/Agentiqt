@@ -5,6 +5,9 @@ from .core import now, iso, parse, number, rth, ET
 from .providers import ProviderError
 from .strategy import completed_bars,cross_signals,backtest
 from .operations import CHANNELS,relay,event_id
+from .ledger import failure
+OUTBOX_COLUMNS=(("route","TEXT"),("requested_at","TEXT"),("resolved_at","TEXT"),("failure_category","TEXT"),("http_status","INTEGER"),("device_receipt","TEXT"))
+OUTBOX_FIELDS=("event_id","channel","state","receipt","at","route","requested_at","resolved_at","failure_category","http_status","device_receipt")
 
 class Institutional:
     def init_institutional(self):
@@ -14,9 +17,16 @@ class Institutional:
             CREATE TABLE IF NOT EXISTS outbox(event_id TEXT NOT NULL,channel TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,at TEXT NOT NULL,PRIMARY KEY(event_id,channel));
             CREATE TABLE IF NOT EXISTS broker_reconciliation(ticket_id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS broker_order_history(id INTEGER PRIMARY KEY,ticket_id TEXT NOT NULL,data TEXT NOT NULL,at TEXT NOT NULL);
-            UPDATE outbox SET state='delivery_unknown' WHERE state='sending';
             PRAGMA user_version=4;
             """)
+            have={r[1] for r in c.execute("PRAGMA table_info(outbox)")}
+            for name,kind in OUTBOX_COLUMNS:
+                if name not in have:c.execute(f"ALTER TABLE outbox ADD COLUMN {name} {kind}")
+            c.execute("UPDATE outbox SET requested_at=at WHERE requested_at IS NULL")
+            c.execute("UPDATE outbox SET route='advisory:'||channel WHERE route IS NULL")
+            # Died mid-send: unknowable from here, never re-sent (the row keeps its primary key).
+            c.execute("UPDATE outbox SET state='delivery_unknown',resolved_at=?,failure_category='interrupted_before_receipt' WHERE state='sending'",(iso(),))
+        self.set("advisory_heartbeat",None);self.set("advisory_delivery_heartbeat",None)
         self.set("scan_state","not_started")
         self.set("scan_heartbeat",None)
         self.set("auto_heartbeat",None)
@@ -50,7 +60,10 @@ class Institutional:
         return {"revision":"REV004","scan_enabled":scan_enabled,"scan_heartbeat":heartbeat,"scan_heartbeat_age_seconds":age,
             "scan_loop_stale":scan_enabled and (age is None or age>max(3*interval,600)),
             "auto_heartbeat":self.get("auto_heartbeat"),"recovery_mode":self.get("recovery_mode",True),
-            "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started"),"scanner":self.scanner_state()}
+            "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started"),"scanner":self.scanner_state(),
+            "advisory":{"scan_enabled":os.getenv("ADVISORY_SCAN_ENABLED","false").lower()=="true","scan_heartbeat":self.get("advisory_heartbeat"),
+                        "delivery_authorised":self.delivery_authorised(),"delivery_heartbeat":self.get("advisory_delivery_heartbeat"),
+                        "status":self.get("advisory_status",{"state":"not_started"}),"ttl_seconds":self.advisory_ttl(),"counts":self.outbox_counts()}}
     def set_recovery(self,enabled):
         from .service import Gate
         with self.lock:
@@ -149,34 +162,92 @@ class Institutional:
             except (ProviderError,ValueError,TypeError,KeyError,Gate) as e:
                 errors.append({"symbol":symbol,"reason":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_or_incomplete_bars"})
         if errors:
-            self.set("advisory_status",{"state":"partial","errors":errors,"at":iso()})
-            return {"state":"partial","events":[],"errors":errors}
+            # Explicit policy: one symbol that cannot be evaluated suppresses EVERY signal of this pass.
+            self.set("advisory_status",{"state":"partial","errors":errors,"at":iso(),"suppressed_signals":len(events),
+                                        "policy":"any_symbol_error_suppresses_all_signals"})
+            return {"state":"partial","events":[],"errors":errors,"suppressed_signals":len(events)}
         with self.conn() as c:
-            for e in events:
-                inserted=c.execute("INSERT OR IGNORE INTO advisory_events VALUES(?,?,?)",(e["id"],json.dumps(e),iso())).rowcount
-                if not inserted:continue
-                for ch in CHANNELS:
-                    enabled=os.getenv(ch.upper()+"_ADVISORY_ENABLED","false").lower()=="true"
-                    if enabled:c.execute("INSERT INTO outbox VALUES(?,?,?,?,?)",(e["id"],ch,"pending",None,iso()))
-        self.set("advisory_status",{"state":"complete","at":iso(),"count":len(events)})
+            for e in events:c.execute("INSERT OR IGNORE INTO advisory_events VALUES(?,?,?)",(e["id"],json.dumps(e),iso()))
+        queued=self.outbox_backfill()
+        self.set("advisory_status",{"state":"complete","at":iso(),"count":len(events),"queued":queued,
+                                    "policy":"any_symbol_error_suppresses_all_signals"})
         return {"state":"complete","events":events,"errors":[]}
+    # ---- advisory delivery: its own worker, its own authorisation (REV004 audit P0-4) ----
+    @staticmethod
+    def channel_enabled(ch):return ch in CHANNELS and os.getenv(ch.upper()+"_ADVISORY_ENABLED","false").lower()=="true"
+    @staticmethod
+    def delivery_authorised():
+        # Separate from ADVISORY_SCAN_ENABLED: scanning (or a manual scan) never implies permission to send.
+        return os.getenv("ADVISORY_DELIVERY_ENABLED","false").lower()=="true"
+    @staticmethod
+    def advisory_ttl():
+        try:v=int(os.getenv("ADVISORY_TTL_SECONDS","300"))
+        except ValueError:v=300
+        return v if 60<=v<=3600 else 300
+    @staticmethod
+    def advisory_batch():
+        try:v=int(os.getenv("ADVISORY_DELIVERY_BATCH","20"))
+        except ValueError:v=20
+        return v if 1<=v<=200 else 20
+    def outbox_backfill(self):
+        """Queue a row for every enabled route of every event still inside the TTL. This also covers a
+        route switched on AFTER the event was stored. Events past the TTL are never queued: no replay."""
+        t=now();ttl=self.advisory_ttl();queued=0
+        with self.conn() as c:
+            for eid,raw in c.execute("SELECT id,data FROM advisory_events ORDER BY at DESC LIMIT 500").fetchall():
+                try:age=(t-parse(json.loads(raw)["observed_at"])).total_seconds()
+                except (KeyError,ValueError,TypeError):continue
+                if age>ttl:continue
+                for ch in CHANNELS:
+                    if self.channel_enabled(ch):
+                        queued+=c.execute("INSERT OR IGNORE INTO outbox(event_id,channel,state,receipt,at,route,requested_at) VALUES(?,?,?,?,?,?,?)",
+                                          (eid,ch,"pending",None,iso(t),"advisory:"+ch,iso(t))).rowcount
+        return queued
+    def outbox_expire(self):
+        """Every overdue pending row gets an explicit final state and reason, whatever the batch size."""
+        t=now();ttl=self.advisory_ttl();authorised=self.delivery_authorised();expired=0
+        with self.conn() as c:
+            for eid,ch,raw in c.execute("SELECT o.event_id,o.channel,e.data FROM outbox o JOIN advisory_events e ON e.id=o.event_id WHERE o.state='pending'").fetchall():
+                if (t-parse(json.loads(raw)["observed_at"])).total_seconds()<=ttl:continue
+                why="delivery_not_authorised" if not authorised else "route_disabled" if not self.channel_enabled(ch) else "ttl_expired"
+                expired+=c.execute("UPDATE outbox SET state='expired',at=?,resolved_at=?,failure_category=? WHERE event_id=? AND channel=? AND state='pending'",(iso(t),iso(t),why,eid,ch)).rowcount
+        return expired
     def deliver_advisories(self):
-        if not rth(self.api.clock(),now()):return
-        with self.conn() as c:rows=c.execute("SELECT o.event_id,o.channel,e.data FROM outbox o JOIN advisory_events e ON e.id=o.event_id WHERE o.state='pending' ORDER BY o.at LIMIT 20").fetchall()
+        self.outbox_backfill();self.outbox_expire()
+        if not self.delivery_authorised():return {"state":"not_authorised","sent":0}
+        with self.conn() as c:rows=c.execute("SELECT o.event_id,o.channel,e.data FROM outbox o JOIN advisory_events e ON e.id=o.event_id WHERE o.state='pending' ORDER BY o.at LIMIT ?",(self.advisory_batch(),)).fetchall()
+        if not rows:return {"state":"idle","sent":0}
+        if not rth(self.api.clock(),now()):return {"state":"outside_session","sent":0}
+        sent=0
         for eid,ch,raw in rows:
-            if not rth(self.api.clock(),now()):return
-            if ch not in CHANNELS or os.getenv(ch.upper()+"_ADVISORY_ENABLED","false").lower()!="true":continue
+            if not rth(self.api.clock(),now()):break
+            if not self.channel_enabled(ch):continue
             e=json.loads(raw)
             with self.conn() as c:
-                if (now()-parse(e["observed_at"])).total_seconds()>300:
-                    c.execute("UPDATE outbox SET state='expired',at=? WHERE event_id=? AND channel=? AND state='pending'",(iso(),eid,ch));continue
+                if (now()-parse(e["observed_at"])).total_seconds()>self.advisory_ttl():
+                    c.execute("UPDATE outbox SET state='expired',at=?,resolved_at=?,failure_category='ttl_expired' WHERE event_id=? AND channel=? AND state='pending'",(iso(),iso(),eid,ch));continue
                 if c.execute("UPDATE outbox SET state='sending',at=? WHERE event_id=? AND channel=? AND state='pending'",(iso(),eid,ch)).rowcount!=1:continue
-            try:receipt=relay(ch,e);state="delivered"
-            except (ProviderError,ValueError,TypeError,KeyError):receipt=None;state="delivery_unknown"
-            with self.conn() as c:c.execute("UPDATE outbox SET state=?,receipt=?,at=? WHERE event_id=? AND channel=?",(state,receipt,iso(),eid,ch))
-            self.event("advisory_delivery",f"{eid[:12]} {ch} {state}")
+            receipt=None;category=None;status=None
+            # One attempt. Anything short of a matching receipt is delivery_unknown and is NOT retried:
+            # the receiver may have accepted it, and only receiver-side dedupe plus an operator can tell.
+            try:receipt=relay(ch,e);state="delivered";status=200
+            except ProviderError as x:state="delivery_unknown";category,status=failure(x)
+            except (ValueError,TypeError,KeyError):state="delivery_unknown";category="invalid_receiver_response"
+            with self.conn() as c:c.execute("UPDATE outbox SET state=?,receipt=?,at=?,resolved_at=?,failure_category=?,http_status=?,device_receipt=? WHERE event_id=? AND channel=?",
+                                            (state,None if receipt is None else str(receipt),iso(),iso(),category,status,getattr(receipt,"device",None),eid,ch))
+            sent+=1
+            self.event("advisory_delivery",f"{eid[:12]} {ch} {state}"+(" "+category if category else ""))
+        return {"state":"delivered_batch","sent":sent}
+    def outbox_counts(self):
+        counts={ch:{} for ch in CHANNELS}
+        with self.conn() as c:
+            for ch,state,n,latest in c.execute("SELECT channel,state,COUNT(*),MAX(resolved_at) FROM outbox GROUP BY channel,state"):
+                counts.setdefault(ch,{})[state]=n
+                if state=="delivered":counts[ch]["last_receipt_at"]=latest
+        return counts
     def advisories(self):
         with self.conn() as c:
             events=[json.loads(r[0]) for r in c.execute("SELECT data FROM advisory_events ORDER BY at DESC LIMIT 100")]
-            deliveries=[dict(zip(("event_id","channel","state","receipt","at"),r)) for r in c.execute("SELECT event_id,channel,state,receipt,at FROM outbox ORDER BY at DESC LIMIT 100")]
-        return {"status":self.get("advisory_status",{"state":"not_started"}),"events":events,"deliveries":deliveries}
+            deliveries=[dict(zip(OUTBOX_FIELDS,r)) for r in c.execute("SELECT "+",".join(OUTBOX_FIELDS)+" FROM outbox ORDER BY at DESC LIMIT 100")]
+        return {"status":self.get("advisory_status",{"state":"not_started"}),"events":events,"deliveries":deliveries,
+                "counts":self.outbox_counts(),"delivery_authorised":self.delivery_authorised(),"ttl_seconds":self.advisory_ttl()}

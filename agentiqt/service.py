@@ -2,7 +2,7 @@ import os, json, sqlite3, threading, uuid, time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
-from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord
+from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category
@@ -152,13 +152,13 @@ class Service(Institutional,Ledger):
             # One logical alert per day per contract: an existing row in ANY state is never sent again.
             if not self.alert_begin(k):continue
             try:
-                receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | NOT a buy/sell instruction; direction/identity unknown.")
+                receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | NOT a buy/sell instruction; direction/identity unknown.")   # default route: flow
                 state,why=self.alert_resolve(k,receipt=receipt)
             except ProviderError as e:state,why=self.alert_resolve(k,error=e)
             self.event("alert",k+" "+state+(" "+why if why else ""))
     def status(self):
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
-           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),
            "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
            "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}

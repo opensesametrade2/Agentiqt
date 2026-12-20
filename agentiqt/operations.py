@@ -5,11 +5,15 @@ from .core import now, iso, parse, number
 from .providers import ProviderError, request, discord
 
 CHANNELS=("discord","android","alerthubpro","orderiqt")
+class Receipt(str):
+    """The receiver's ACCEPTANCE receipt. `device` is a separate fact (a handset acknowledged it) and
+    stays None unless the receiver reports one: acceptance is never presented as device delivery."""
+    device=None
 def relay(channel,event):
     if channel=="discord":
-        receipt=discord(f"AgentIQT ADVISORY | {event['symbol']} {event['side']} | completed daily bar {event['bar_date']} | no execution authority")
-        if not receipt.get("id"): raise ProviderError("discord_receipt_missing")
-        return str(receipt["id"])
+        receipt=discord(f"AgentIQT ADVISORY | {event['symbol']} {event['side']} | completed daily bar {event['bar_date']} | no execution authority","advisory")
+        if not isinstance(receipt,dict) or not receipt.get("id"): raise ProviderError("discord_receipt_missing")
+        return Receipt(receipt["id"])
     prefix=channel.upper()
     endpoint=os.getenv(prefix+"_RELAY_URL","")
     secret=os.getenv(prefix+"_RELAY_SECRET","")
@@ -17,7 +21,7 @@ def relay(channel,event):
     if url.scheme!="https" or not url.hostname or url.username or url.password or url.query or url.fragment or len(secret)<32:
         raise ProviderError("relay_not_configured")
     body={"schema":"agentiqt.advisory.v1","event":event,"target":channel,
-          "execution_authority":False}
+          "execution_authority":False,"sent_at":iso()}
     if channel=="android": body["platform"]="android"
     # The receiver verifies HMAC over the exact JSON serialization used by request().
     encoded=json.dumps(body,allow_nan=False).encode()
@@ -25,7 +29,10 @@ def relay(channel,event):
     response=request("https://"+url.netloc,url.path or "/",headers={"X-AgentIQT-Signature":"sha256="+signature,"Idempotency-Key":event["id"]},body=body,method="POST",timeout=10)
     if not isinstance(response,dict) or response.get("accepted") is not True or response.get("event_id")!=event["id"] or not response.get("receipt_id"):
         raise ProviderError("relay_receipt_missing")
-    return str(response["receipt_id"])
+    receipt=Receipt(str(response["receipt_id"])[:128])
+    device=response.get("device_receipt_id")
+    if channel=="android" and isinstance(device,(str,int)) and str(device):receipt.device=str(device)[:128]
+    return receipt
 
 def event_id(symbol,side,date,period):
     return hashlib.sha256(f"daily_sma_cross|{symbol}|{side}|{date}|{period}".encode()).hexdigest()

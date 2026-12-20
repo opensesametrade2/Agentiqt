@@ -1,5 +1,5 @@
 """Server-side adapters. Fixed API origins, no secrets in logs, no auto retry of writes."""
-import json, os, urllib.request, urllib.parse, urllib.error
+import hashlib, json, os, urllib.request, urllib.parse, urllib.error
 class ProviderError(RuntimeError): pass
 def _failed(message,http_status=None,kind=None):
     e=ProviderError(message);e.http_status=http_status;e.kind=kind
@@ -120,8 +120,34 @@ def analysis(role,evidence):
     texts=[c["text"] for o in r.get("output",[]) if o.get("type")=="message" for c in o.get("content",[]) if c.get("type")=="output_text" and "text" in c]
     if r.get("status")!="completed" or not texts:raise ProviderError("ai_response_incomplete")
     return "\n".join(texts)
-def discord(message):
-    webhook=os.getenv("DISCORD_WEBHOOK_URL","")
-    u=urllib.parse.urlsplit(webhook)
-    if u.scheme!="https" or u.netloc!="discord.com" or not u.path.startswith("/api/webhooks/") or u.query or u.fragment:raise ProviderError("discord_not_configured_or_invalid")
+# One Discord webhook per purpose (REV004 audit P0-3). A dedicated variable wins; the shared legacy
+# DISCORD_WEBHOOK_URL is only the fallback, and the status page says which one a route resolved to.
+DISCORD_ROUTES={"flow":"DISCORD_WEBHOOK_URL_FLOW","advisory":"DISCORD_WEBHOOK_URL_ADVISORY"}
+def _discord_url(route):
+    name=DISCORD_ROUTES[route] if os.getenv(DISCORD_ROUTES[route]) else "DISCORD_WEBHOOK_URL"
+    raw=os.getenv(name,"");u=urllib.parse.urlsplit(raw)
+    parts=u.path.split("/")
+    ok=u.scheme=="https" and u.netloc=="discord.com" and u.path.startswith("/api/webhooks/") and not u.query and not u.fragment and len(parts)==5 and parts[3] and parts[4]
+    return name,raw,(u if ok else None)
+def route_environment():
+    v=os.getenv("ALERT_ROUTE_ENVIRONMENT","production").strip().lower()
+    return v if v in {"test","production"} else "invalid"
+def discord_routes():
+    """Redacted identity of every Discord route: a fingerprint of the webhook ID only. Never the URL or token."""
+    out={}
+    for route in DISCORD_ROUTES:
+        name,raw,u=_discord_url(route)
+        out[route]={"route":"discord:"+route,"state":"missing" if not raw else "configured" if u else "invalid","source":name,
+                    "dedicated":name!="DISCORD_WEBHOOK_URL","fingerprint":hashlib.sha256(u.path.split("/")[3].encode()).hexdigest()[:10] if u else None,
+                    "environment":route_environment()}
+    prints=[r["fingerprint"] for r in out.values() if r["fingerprint"]]
+    shared=len(prints)==2 and prints[0]==prints[1]
+    for r in out.values():r["shared_with_other_route"]=shared
+    return out
+def discord(message,route="flow"):
+    name,raw,u=_discord_url(route)
+    if not u:raise ProviderError("discord_not_configured_or_invalid")
+    env=route_environment()
+    if env=="invalid":raise ProviderError("discord_route_environment_invalid")
+    if env=="test":message="[TEST] "+message
     return request("https://discord.com",u.path,{"wait":"true"},body={"content":message[:1900],"allowed_mentions":{"parse":[]}},method="POST")

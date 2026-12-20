@@ -93,7 +93,7 @@ class Operations(ServiceFixture):
         from agentiqt.core import iso
         closes=[100]*20+[105]
         self.f.stock_bars=lambda *a:[{"t":iso(T-timedelta(days=len(closes)-i)),"o":c,"c":c} for i,c in enumerate(closes)]
-        with patch("agentiqt.institutional.now",return_value=T),patch.dict(os.environ,{"DISCORD_ADVISORY_ENABLED":"true","ADVISORY_SMA_PERIOD":"20"}):
+        with patch("agentiqt.institutional.now",return_value=T),patch.dict(os.environ,{"DISCORD_ADVISORY_ENABLED":"true","ADVISORY_SMA_PERIOD":"20","ADVISORY_DELIVERY_ENABLED":"true"}):
             r=self.s.scan_advisory();self.assertEqual(r["state"],"complete");self.assertEqual(len(r["events"]),1)
             self.s.scan_advisory()
             with patch("agentiqt.institutional.relay",return_value="receipt") as mock:

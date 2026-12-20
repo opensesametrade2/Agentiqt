@@ -28,6 +28,10 @@ async def supervised_loop(service,name,work,interval):
             try:await asyncio.to_thread(service.set,name+"_heartbeat",iso())
             except Exception:log.exception("could not persist heartbeat")
         await asyncio.sleep(interval)
+def delivery_interval():
+    try:v=int(os.getenv("ADVISORY_DELIVERY_INTERVAL_SECONDS","30"))
+    except ValueError:v=30
+    return v if 15<=v<=300 else 30
 @asynccontextmanager
 async def lifespan(app):
     global svc,auth
@@ -38,12 +42,17 @@ async def lifespan(app):
         tasks.append(asyncio.create_task(supervised_loop(svc,"scan",svc.scan,interval)))
     if svc.auto_enabled():
         tasks.append(asyncio.create_task(supervised_loop(svc,"auto",svc.auto_tick,15)))
-    if os.getenv("ADVISORY_SCAN_ENABLED","false").lower()=="true":
+    advisory_scan=os.getenv("ADVISORY_SCAN_ENABLED","false").lower()=="true"
+    if advisory_scan:
         def run_advisory():
             if not advisory_lock.acquire(False):return
-            try:svc.scan_advisory();svc.deliver_advisories()
+            try:svc.scan_advisory()
             finally:advisory_lock.release()
         tasks.append(asyncio.create_task(supervised_loop(svc,"advisory",run_advisory,300)))
+    if advisory_scan or svc.delivery_authorised():
+        # Delivery is its own bounded worker: a 300 s scan cadence can no longer starve a 300 s TTL.
+        # It always runs the backfill/expiry bookkeeping; it SENDS only when ADVISORY_DELIVERY_ENABLED=true.
+        tasks.append(asyncio.create_task(supervised_loop(svc,"advisory_delivery",svc.deliver_advisories,delivery_interval())))
     try:yield
     finally:
         for task in tasks:task.cancel()
