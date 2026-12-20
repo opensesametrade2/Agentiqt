@@ -45,6 +45,16 @@ jobs:
       - name: UI error-message tests (node)
         run: node --test tests/web/errors.test.mjs
 
+  image:
+    # REV004 audit A17: the image must build and start as a non-root single worker with fixture settings,
+    # serve the UI assets and keep the private API closed. No provider key is present, so nothing can be called.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image and smoke-test it
+        run: bash scripts/image_smoke.sh
+
   wiring:
     # A module can be fully tested and still never be reached by the running
     # app. Fail CI when a production module is not imported from the ASGI

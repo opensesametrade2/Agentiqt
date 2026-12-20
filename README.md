@@ -1,3 +1,23 @@
+# AgentIQT REV004 — current revision
+
+REV004 is the deployed revision. Sign-in is by **email and password** (`ADMIN_USERNAME` + `ADMIN_PASSWORD_HASH`,
+made with `scripts/hash_password.py`); the REV003 access-token sign-in described further down is off unless
+`ALLOW_LEGACY_ADMIN_TOKEN=YES`. Operations, flags and the audit corrective actions are in
+[REV004_RUNBOOK.md](REV004_RUNBOOK.md); release gates are in [RELEASE_GATES.md](RELEASE_GATES.md).
+
+Defaults that matter (all in `.env.example`):
+- `OBSERVATION_ONLY=true` — no order, cancel or arm path works, at the broker adapter itself.
+- `ADVISORY_DELIVERY_ENABLED=false` — advisory signals are scanned and queued but not sent.
+- `BROKER_MODE=paper`, `ENABLE_LIVE_MANUAL=NO`, `REV004_LIVE_APPROVED=NO`, `ENABLE_PAPER_AUTOPILOT=NO`.
+- Optional read-only observer account: `OBSERVER_USERNAME` + `OBSERVER_PASSWORD_HASH`.
+
+Local tests: `python -m pytest tests -q` (Python 3.12, `requirements.txt` + `requirements-dev.txt`) and
+`node --test tests/web/errors.test.mjs`. Every provider response in the tests is a fixture.
+
+The text below is the original REV003 description, kept for scope and history.
+
+---
+
 # AgentIQT REV003 — integration pilot for IT deployment
 
 This is a server-backed implementation, not a hosted demo and not a verified production trading system. It does not contain provider credentials or synthetic trade recommendations. No external API calls, real trades, Docker deployment, or live Discord delivery have been performed in the build environment. The previous AgentIQT Sites registration has no published version; this package is an independent VPS deployment candidate.

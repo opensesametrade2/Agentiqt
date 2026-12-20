@@ -28,3 +28,48 @@ HTTPS fixed server-side URLs, no credentials in browser. Android endpoint target
 
 ## Acceptance status
 Local fixture/HTTP tests and syntax checks are evidence for code only. Docker workflow, production credentials, deployed SHA, provider entitlements, Android delivery, receiver integration, paper fills, risk calibration, security review, and actual backup/restore remain unverified. No live route or trade authorized by this patch.
+
+## Audit corrective actions (register of 2026-12-20)
+Built and tested with fixtures only. Nothing here sends an alert, places an order or changes a strategy threshold.
+
+### New settings and their defaults
+| Setting | Default | Effect |
+|---|---|---|
+| `OBSERVATION_ONLY` | `true` | Every submit / cancel / arm path refuses (HTTP 409) and the Alpaca adapter builds no order or cancel request. Only the exact value `false` restores paper routing; that needs owner sign-off first. |
+| `DISCORD_WEBHOOK_URL_FLOW`, `DISCORD_WEBHOOK_URL_ADVISORY` | empty | One webhook per purpose. Empty = fall back to `DISCORD_WEBHOOK_URL` (both routes then report `shared_with_other_route: true`). |
+| `ALERT_ROUTE_ENVIRONMENT` | `production` | `test` prefixes every Discord message with `[TEST]`. Any other word refuses to send. |
+| `ADVISORY_DELIVERY_ENABLED` | `false` | Advisory delivery authorisation, separate from `ADVISORY_SCAN_ENABLED` and from the manual scan button. |
+| `ADVISORY_DELIVERY_INTERVAL_SECONDS` / `_BATCH` / `ADVISORY_TTL_SECONDS` | 30 / 20 / 300 | Delivery worker cadence, rows per pass, signal lifetime. |
+| `SCAN_BUDGET_SECONDS` | `300` | A cycle that runs longer stops, names the symbols it did not reach, is `partial` and publishes nothing. `0` disables. |
+| `SCAN_CHUNK_SIZE` | `0` | `0` = whole universe every cycle. `N` = N symbols per cycle in rotation; a chunk is never recorded as a complete scan. |
+| `OBSERVER_USERNAME`, `OBSERVER_PASSWORD_HASH` | empty | Read-only account: every POST except logout answers 403. |
+| `TRUSTED_PROXY_IPS` | empty | Socket IPs of our own reverse proxy; only then is `X-Forwarded-For` used for the login throttle. |
+| `WEB_CONCURRENCY` | `1` | Any other value refuses to start (sessions and locks are in-process). |
+| `PROVIDER_READ_RETRIES` | `1` | Extra attempts for plain GET reads after 429 / 5xx / timeout. Writes are attempted once. |
+| `AI_DAILY_CALL_LIMIT` | `200` | Paid model calls per ET day. |
+| `NEWS_STALE_HOURS` | `72` | Age after which a news item is labelled stale. |
+
+### Alert routing policy (unchanged, now recorded)
+- Observed option activity: after a complete scan, the two best-ranked ideas of that scan are the only candidates;
+  a contract is announced at most once per ET day. This is **not** a cap of two alerts per day, and two contracts that
+  were already announced keep the next-ranked ones from being considered in that scan. `/api/status.last_publish`
+  shows, per scan, how many candidates were sent and why each other one was not (`already_alerted_today`,
+  `stale_quote_at_publish`, `spread_at_publish`, `quote_unavailable_at_publish`, `idea_aged_out`, `not_actionable`).
+  Changing the candidate rule or adding a daily cap is an owner decision and was not made here.
+- Advisory signals: any symbol that cannot be evaluated suppresses every signal of that pass (`advisory_status.policy`).
+  An outbox row is created for each enabled route, including a route enabled later while the signal is still inside its
+  TTL. A row past the TTL is `expired` with a reason (`ttl_expired`, `delivery_not_authorised`, `route_disabled`); it is
+  never replayed. One send attempt per row: anything short of a matching receipt is `delivery_unknown`, not retried.
+
+### Relay contract additions (`agentiqt.advisory.v1`, additive)
+- The signed body now carries `sent_at` (ISO-8601 UTC). A receiver should reject a body older than its tolerance.
+- A receiver may add `device_receipt_id` to its answer (Android only). It is stored in `outbox.device_receipt`,
+  apart from the acceptance `receipt`; acceptance is never shown as device delivery.
+- `tests/receiver_contract.py` is a reference receiver for IT to compare a real receiver against.
+
+### Live checks after deploy (read-only)
+1. `GET /healthz` shows the new `build_sha`.
+2. Signed in: `GET /api/status` shows `observation_only: true`, `routes`, `providers`, `auth`, `coverage`, `last_publish`.
+3. `GET /api/operations` shows `advisory.delivery_authorised: false` and both advisory heartbeats.
+4. `POST /api/kill {"enabled":false}` after exiting recovery answers 409 `observation-only mode` (no broker call is made).
+
