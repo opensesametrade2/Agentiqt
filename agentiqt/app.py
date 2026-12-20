@@ -78,6 +78,8 @@ BASE=Path(__file__).resolve().parent.parent/"web"
 def index():return FileResponse(BASE/"index.html")
 @app.get("/app.js")
 def js():return FileResponse(BASE/"app.js",media_type="application/javascript")
+@app.get("/errors.js")
+def errors_js():return FileResponse(BASE/"errors.js",media_type="application/javascript")
 @app.get("/style.css")
 def css():return FileResponse(BASE/"style.css",media_type="text/css")
 @app.get("/healthz")
