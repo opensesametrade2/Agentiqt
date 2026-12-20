@@ -112,11 +112,7 @@ def research(r:Research):
 class Kill(BaseModel):
     enabled:bool
 @app.post("/api/kill",dependencies=[Depends(authorized)])
-def kill(r:Kill):
-    with svc.lock:
-        if not r.enabled and svc.get("recovery_mode",True):raise Gate("exit recovery mode before arming")
-        svc.set("kill",r.enabled);svc.event("kill_switch","engaged" if r.enabled else "disengaged")
-    return svc.status()
+def kill(r:Kill):return svc.set_kill(r.enabled)
 class Preview(BaseModel):
     symbol:str
     qty:StrictInt

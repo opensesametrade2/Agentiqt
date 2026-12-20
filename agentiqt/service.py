@@ -2,7 +2,7 @@ import os, json, sqlite3, threading, uuid, time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
-from .providers import Alpaca, ProviderError, news, analysis, discord
+from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category
@@ -158,7 +158,7 @@ class Service(Institutional,Ledger):
             self.event("alert",k+" "+state+(" "+why if why else ""))
     def status(self):
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
-           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),
            "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
            "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
@@ -166,7 +166,18 @@ class Service(Institutional,Ledger):
         a=self.api.account()
         return {"mode":self.api.mode,"account":{k:a.get(k) for k in ("status","equity","cash","buying_power","options_buying_power","options_trading_level","trading_blocked")},
                 "positions":self.api.positions(),"orders":self.api.orders("all")}
+    def execution_gate(self):
+        """Observation-only lock (REV004 audit P0). Checked first on every submit/cancel/arm path."""
+        if observation_only():raise Gate("observation-only mode: order execution is disabled on this server")
+    def set_kill(self,enabled):
+        with self.lock:
+            if not enabled:
+                if self.get("recovery_mode",True):raise Gate("exit recovery mode before arming")
+                self.execution_gate()
+            self.set("kill",bool(enabled));self.event("kill_switch","engaged" if enabled else "disengaged")
+        return self.status()
     def check_order(self,symbol,qty,side,price=None):
+        self.execution_gate()
         if self.get("kill",True):raise Gate("kill switch engaged")
         if self.get("recovery_mode",True):raise Gate("recovery mode engaged")
         if self.api.mode=="live" and (os.getenv("ENABLE_LIVE_MANUAL")!="I_ACCEPT_LIVE_MANUAL_RISK" or os.getenv("REV004_LIVE_APPROVED")!="YES"):raise Gate("live manual routing locked")
@@ -246,6 +257,9 @@ class Service(Institutional,Ledger):
                 response=self.api.submit(payload)
                 if not response.get("id"):raise ProviderError("missing_broker_order_id")
                 state="broker_acknowledged"
+            except ExecutionDisabled:
+                # The adapter refused before any network call: provably nothing reached the broker.
+                state="blocked_observation_only";response={"status":"not sent; observation-only mode"}
             except (ProviderError,ValueError,TypeError,KeyError):state="unknown";response={"status":"unknown; reconcile by client order ID"}
             with self.conn() as c:c.execute("update tickets set state=? where id=?",(state,cid))
             if state=="broker_acknowledged":self.record_reconciliation(cid,{**response,"client_order_id":cid})
@@ -267,7 +281,7 @@ class Service(Institutional,Ledger):
     def tickets(self):
         with self.conn() as c:return [{"id":r[0],"state":r[1],"data":json.loads(r[2])} for r in c.execute("select id,state,data from tickets order by at desc limit 100")]
     def auto_enabled(self):
-        return self.api.mode=="paper" and os.getenv("ENABLE_PAPER_AUTOPILOT")=="I_ACCEPT_PAPER_AUTOMATION"
+        return not observation_only() and self.api.mode=="paper" and os.getenv("ENABLE_PAPER_AUTOPILOT")=="I_ACCEPT_PAPER_AUTOMATION"
     def auto_tick(self):
         """Paper-only autonomous pilot; deliberately never routes live. One dedicated position.
         Uncertain submissions and mismatched inventory require operator reconciliation.

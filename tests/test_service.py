@@ -51,7 +51,8 @@ class Core(unittest.TestCase):
 class ServiceFixture(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
-        self.env=patch.dict(os.environ,{"WATCHLIST":"AAPL","EXPECTED_BROKER_ACCOUNT_ID":"paper-1","MAX_CONTRACTS":"1","MAX_ORDER_DEBIT":"500","MAX_DAILY_DEBIT":"1000","DISCORD_ENABLED":"false","ENABLE_LIVE_MANUAL":"NO"})
+        self.env=patch.dict(os.environ,{"WATCHLIST":"AAPL","EXPECTED_BROKER_ACCOUNT_ID":"paper-1","MAX_CONTRACTS":"1","MAX_ORDER_DEBIT":"500","MAX_DAILY_DEBIT":"1000","DISCORD_ENABLED":"false","ENABLE_LIVE_MANUAL":"NO",
+            "OBSERVATION_ONLY":"false"})  # the execution tests below exercise the unlocked path; tests/test_audit_execution.py covers the default lock
         self.env.start();self.addCleanup(self.env.stop)
         self.time=patch("agentiqt.service.now",return_value=T);self.time.start();self.addCleanup(self.time.stop)
         self.f=Fake();self.f.submitted=[];self.f.fails=False

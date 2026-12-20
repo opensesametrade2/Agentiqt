@@ -4,6 +4,13 @@ class ProviderError(RuntimeError): pass
 def _failed(message,http_status=None,kind=None):
     e=ProviderError(message);e.http_status=http_status;e.kind=kind
     return e
+class ExecutionDisabled(ProviderError):
+    """Raised BEFORE any network call: nothing was sent to the broker."""
+def observation_only():
+    # REV004 audit P0: observation-only is the default. Only the exact word "false" unlocks broker writes.
+    return os.getenv("OBSERVATION_ONLY","true").strip().lower()!="false"
+def execution_guard():
+    if observation_only():raise ExecutionDisabled("execution_disabled_observation_only")
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*a,**kw): return None
 OPENER=urllib.request.build_opener(NoRedirect)
@@ -71,9 +78,13 @@ class Alpaca:
         r=self.market("/v2/stocks/bars",{"symbols":ticker,"start":start,"end":end,"timeframe":"1Day","feed":self.stock_feed,"limit":1000})
         if r.get("next_page_token"): raise ProviderError("stock_bars_incomplete")
         return r["bars"].get(ticker,[])
-    def submit(self,order): return self.broker("/v2/orders",body=order,method="POST")
+    def submit(self,order):
+        execution_guard()   # lowest adapter boundary: no flag, operator or caller gets past this
+        return self.broker("/v2/orders",body=order,method="POST")
     def by_client_id(self,cid): return self.broker("/v2/orders:by_client_order_id",{"client_order_id":cid})
-    def cancel(self,oid):return self.broker("/v2/orders/"+urllib.parse.quote(oid,safe=""),method="DELETE")
+    def cancel(self,oid):
+        execution_guard()
+        return self.broker("/v2/orders/"+urllib.parse.quote(oid,safe=""),method="DELETE")
 def news(ticker):
     key=os.getenv("FMP_API_KEY")
     if not key: raise ProviderError("fmp_not_configured")

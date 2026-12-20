@@ -85,6 +85,7 @@ class Institutional:
         if exposure+debit>equity*exp_limit/100:raise Gate("aggregate account option exposure limit")
     def cancel_owned_order(self,order_id,confirmation):
         from .service import Gate
+        self.execution_gate()
         if confirmation!="CANCEL PAPER ORDER" or self.api.mode!="paper":raise Gate("paper-only explicit cancellation")
         with self.lock:
             account=self.api.account()
