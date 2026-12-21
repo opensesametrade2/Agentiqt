@@ -181,6 +181,17 @@ def _news(ticker):
     if not isinstance(r,list): raise ProviderError("news_shape")
     return [{k:str(x.get(k,""))[:600] for k in ("title","publishedDate","publisher","url")} for x in r[:5] if isinstance(x,dict)]
 AI_INPUT_LIMIT=60000
+# The AI base URL is configurable so a provider other than OpenAI can serve the
+# agents. OpenAI answers the Responses API (/v1/responses); most compatible
+# providers (DeepSeek and friends) only answer Chat Completions, and the two
+# return different shapes, so the endpoint is chosen from the base URL and each
+# shape is parsed separately. Default stays api.openai.com, so an unset
+# OPENAI_BASE_URL behaves exactly as before.
+AI_BASE_DEFAULT="https://api.openai.com"
+def ai_base():return (os.getenv("OPENAI_BASE_URL") or AI_BASE_DEFAULT).rstrip("/")
+def ai_uses_responses_api():
+    # Only OpenAI's own host is known to implement /v1/responses.
+    return "api.openai.com" in ai_base()
 def analysis(role,evidence):return observed("ai",lambda:_analysis(role,evidence))
 def _analysis(role,evidence):
     key,model=os.getenv("OPENAI_API_KEY"),os.getenv("OPENAI_MODEL")
@@ -190,12 +201,28 @@ def _analysis(role,evidence):
             "Output concise text; separate observed facts from interpretations. You cannot authorize orders.")
     payload=json.dumps(evidence,allow_nan=False)
     if len(payload)>AI_INPUT_LIMIT:raise ProviderError("ai_input_too_large")     # cost control: refuse before the paid call
-    r=request("https://api.openai.com","/v1/responses",headers={"Authorization":"Bearer "+key},body={"model":model,"instructions":prompt,
-       "input":payload,"max_output_tokens":400,"store":False},timeout=45)
-    try:
-        texts=[c["text"] for o in r.get("output",[]) if o.get("type")=="message" for c in o.get("content",[]) if c.get("type")=="output_text" and isinstance(c.get("text"),str) and c["text"].strip()]
-        complete=r.get("status")=="completed"
-    except (AttributeError,TypeError,KeyError):raise ProviderError("ai_response_invalid") from None
+    base,auth=ai_base(),{"Authorization":"Bearer "+key}
+    if ai_uses_responses_api():
+        r=request(base,"/v1/responses",headers=auth,body={"model":model,"instructions":prompt,
+           "input":payload,"max_output_tokens":400,"store":False},timeout=45)
+        try:
+            texts=[c["text"] for o in r.get("output",[]) if o.get("type")=="message" for c in o.get("content",[]) if c.get("type")=="output_text" and isinstance(c.get("text"),str) and c["text"].strip()]
+            complete=r.get("status")=="completed"
+        except (AttributeError,TypeError,KeyError):raise ProviderError("ai_response_invalid") from None
+    else:
+        # Chat Completions. max_tokens must cover reasoning models that spend the
+        # budget on hidden reasoning tokens before emitting any visible text:
+        # at 8 tokens deepseek-flash returned an empty string with 7 reasoning tokens.
+        r=request(base,"/v1/chat/completions",headers=auth,body={"model":model,"messages":[
+            {"role":"system","content":prompt},{"role":"user","content":payload}],
+            "max_tokens":1200},timeout=45)
+        try:
+            choices=r.get("choices") or []
+            texts=[c["message"]["content"] for c in choices
+                   if isinstance(c.get("message"),dict) and isinstance(c["message"].get("content"),str) and c["message"]["content"].strip()]
+            # A truncated answer is not a usable analysis.
+            complete=bool(choices) and choices[0].get("finish_reason") in (None,"stop","end_turn")
+        except (AttributeError,TypeError,KeyError):raise ProviderError("ai_response_invalid") from None
     if not complete or not texts:raise ProviderError("ai_response_incomplete")
     return "\n".join(texts)
 # One Discord webhook per purpose (REV004 audit P0-3). A dedicated variable wins; the shared legacy
