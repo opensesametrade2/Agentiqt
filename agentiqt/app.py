@@ -196,6 +196,15 @@ def advisory_scan():
         return result
     finally:advisory_lock.release()
 
+class StrategyDraft(BaseModel):
+    text:str=Field(min_length=1,max_length=300)
+@app.post("/api/strategy-draft",dependencies=[Depends(operator)])
+def strategy_draft(r:StrategyDraft):
+    from .strategy_draft import draft
+    from fastapi import HTTPException
+    try:return draft(r.text)
+    except ValueError as ex:raise HTTPException(status_code=422,detail=str(ex))
+
 class Backtest(BaseModel):
     symbol:str=Field(min_length=1,max_length=6)
     period:int=Field(default=20,ge=2,le=50)
