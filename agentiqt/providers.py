@@ -1,6 +1,6 @@
 """Server-side adapters. Fixed API origins, no secrets in logs, no auto retry of writes."""
 import hashlib, json, os, threading, time, urllib.request, urllib.parse, urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 class ProviderError(RuntimeError): pass
 def _failed(message,http_status=None,kind=None):
     e=ProviderError(message);e.http_status=http_status;e.kind=kind
@@ -106,24 +106,38 @@ class Alpaca:
     def clock(self): return self.broker("/v2/clock")
     def account(self): return self.broker("/v2/account")
     def positions(self): return self.broker("/v2/positions")
-    ORDER_PAGE=500;ORDER_PAGES=20
+    ORDER_PAGE=500;ORDER_PAGES=40
+    @staticmethod
+    def _just_before(stamp):
+        """One microsecond before an RFC 3339 timestamp (the broker sends nanoseconds; they are cut, not rounded)."""
+        text=str(stamp).replace("Z","+00:00");head,dot,rest=text.partition(".")
+        if dot:
+            n=0
+            while n<len(rest) and rest[n].isdigit():n+=1
+            digits,zone=rest[:n],rest[n:]
+            text=head+"."+digits[:6].ljust(6,"0")+zone
+        return (datetime.fromisoformat(text)-timedelta(microseconds=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     def orders(self,status="open"):
         """Complete list or ProviderError: never a silently truncated one (REV004 audit, order-read completeness).
-        Alpaca has no page token for orders; pages walk forward on submitted_at."""
+        Alpaca has no page token for orders; pages walk forward on submitted_at. The next page starts one
+        microsecond BEFORE the last row seen, so rows sharing that timestamp are read again (and de-duplicated
+        by id) instead of being skipped."""
         out={};after=None
         for _ in range(self.ORDER_PAGES):
             p={"status":status,"limit":self.ORDER_PAGE,"direction":"asc"}
             if after:p["after"]=after
             page=self.broker("/v2/orders",p)
             if not isinstance(page,list):raise ProviderError("orders_shape")
+            before=len(out)
             for o in page:
                 if not isinstance(o,dict) or not o.get("id"):raise ProviderError("orders_shape")
                 out[o["id"]]=o
             if len(page)<self.ORDER_PAGE:return list(out.values())
-            first,last=page[0].get("submitted_at"),page[-1].get("submitted_at")
-            # A full page whose rows share one timestamp cannot be walked past without losing rows.
-            if not last or first==last:raise ProviderError("orders_list_incomplete")
-            after=last
+            last=page[-1].get("submitted_at")
+            # A full page that brought nothing new cannot be walked past: more rows share one instant than fit a page.
+            if not last or len(out)==before:raise ProviderError("orders_list_incomplete")
+            try:after=self._just_before(last)
+            except (ValueError,TypeError):raise ProviderError("orders_shape") from None
         raise ProviderError("orders_list_incomplete")
     def calendar(self,start,end): return self.broker("/v2/calendar",{"start":start,"end":end})
     def contract(self,s): return self.broker("/v2/options/contracts/"+urllib.parse.quote(s,safe=""))

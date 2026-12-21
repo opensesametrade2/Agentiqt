@@ -87,34 +87,50 @@ class ApiLock(unittest.TestCase):
                 self.assertTrue(c.get("/api/status",headers=h).json()["observation_only"])
                 self.assertEqual(c.post("/api/kill",headers=h,json={"enabled":True}).status_code,200)
 
-def order(i,ts):return {"id":"o%d"%i,"submitted_at":ts,"status":"new"}
+def stamp(n):return "2026-12-16T15:00:%02d.123456789Z"%n
+def order(i,n):return {"id":"o%d"%i,"submitted_at":stamp(n),"status":"new"}
 class OrderListCompleteness(unittest.TestCase):
-    """A16: the open/all order list is complete or the read fails; arming never sees a truncated list."""
+    """A16: the open/all order list is complete or the read fails; arming never sees a truncated list.
+    The fake below filters like the broker: rows strictly AFTER `after`, oldest first, `limit` rows."""
     def setUp(self):
         env=patch.dict(os.environ,{"BROKER_MODE":"paper","ALPACA_BROKER_KEY":"k","ALPACA_BROKER_SECRET":"s"});env.start();self.addCleanup(env.stop)
-        self.pages=[];self.calls=[]
+        self.book=[];self.calls=[]
         def fake(base,path,params=None,*a,**kw):
-            self.calls.append(dict(params or {}));return self.pages.pop(0)
+            self.calls.append(dict(params or {}))
+            if not isinstance(self.book,list) or any(not isinstance(o,dict) or "submitted_at" not in o for o in self.book):return self.book
+            after=params.get("after")
+            rows=[o for o in sorted(self.book,key=lambda o:o["submitted_at"]) if not after or o["submitted_at"].replace("Z","")>after.replace("Z","")]
+            return rows[:params["limit"]]
         w=patch.object(providers,"request",side_effect=fake);w.start();self.addCleanup(w.stop)
-        self.a=Alpaca();self.a.ORDER_PAGE=3;self.a.ORDER_PAGES=3
+        self.a=Alpaca();self.a.ORDER_PAGE=3;self.a.ORDER_PAGES=4
+    def ids(self,status="open"):return sorted(o["id"] for o in self.a.orders(status))
     def test_short_page_is_complete(self):
-        self.pages=[[order(1,"t1"),order(2,"t2")]]
-        self.assertEqual([o["id"] for o in self.a.orders("open")],["o1","o2"])
+        self.book=[order(1,1),order(2,2)]
+        self.assertEqual(self.ids(),["o1","o2"])
         self.assertEqual(self.calls,[{"status":"open","limit":3,"direction":"asc"}])
     def test_full_pages_are_walked_to_the_end(self):
-        self.pages=[[order(1,"t1"),order(2,"t2"),order(3,"t3")],[order(3,"t3"),order(4,"t4")]]
-        self.assertEqual([o["id"] for o in self.a.orders("all")],["o1","o2","o3","o4"])
-        self.assertEqual(self.calls[1]["after"],"t3")
+        self.book=[order(i,i) for i in range(1,8)]
+        self.assertEqual(self.ids("all"),["o%d"%i for i in range(1,8)])
+        self.assertEqual(self.calls[1]["after"],"2026-12-16T15:00:03.123455Z")       # one microsecond before row 3
+    def test_rows_sharing_the_boundary_timestamp_are_not_skipped(self):
+        # o3 and o4 were submitted in the same instant; the page boundary falls between them.
+        self.book=[order(1,1),order(2,2),order(3,3),order(4,3),order(5,5)]
+        self.assertEqual(self.ids("all"),["o1","o2","o3","o4","o5"])
     def test_page_cap_fails_closed(self):
-        self.pages=[[order(i*3+1,"a%d"%i),order(i*3+2,"b%d"%i),order(i*3+3,"c%d"%i)] for i in range(3)]
+        self.book=[order(i,i) for i in range(1,40)]
         with self.assertRaisesRegex(ProviderError,"orders_list_incomplete"):self.a.orders("open")
-    def test_unwalkable_page_fails_closed(self):
-        self.pages=[[order(1,"t"),order(2,"t"),order(3,"t")]]
+        self.assertEqual(len(self.calls),4)
+    def test_more_rows_in_one_instant_than_a_page_fails_closed(self):
+        self.book=[order(i,7) for i in range(1,6)]
         with self.assertRaisesRegex(ProviderError,"orders_list_incomplete"):self.a.orders("open")
     def test_malformed_list_fails_closed(self):
-        for bad in ({"orders":[]},[{"submitted_at":"t"}],["x"]):
-            self.pages=[bad]
+        for bad in ({"orders":[]},[{"submitted_at":"t"}],["x"],[{"id":"a","submitted_at":"t1"},{"id":"b","submitted_at":"t2"},{"id":"c","submitted_at":"not a time"}]):
+            self.book=bad
             with self.assertRaisesRegex(ProviderError,"orders_shape"):self.a.orders("open")
+    def test_timestamp_step(self):
+        self.assertEqual(Alpaca._just_before("2026-12-16T15:00:03.123456789Z"),"2026-12-16T15:00:03.123455Z")
+        self.assertEqual(Alpaca._just_before("2026-12-16T15:00:03Z"),"2026-12-16T15:00:02.999999Z")
+        self.assertEqual(Alpaca._just_before("2026-12-16T10:00:03.5-05:00"),"2026-12-16T15:00:03.499999Z")
 
 class IncompleteListNeverArms(ServiceFixture):
     def test_recovery_exit_and_preview_refuse_when_the_list_cannot_be_read_completely(self):
