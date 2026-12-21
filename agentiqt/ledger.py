@@ -34,6 +34,7 @@ def provider_category(error):
     if kind=="timeout":return "timeout",None
     if kind=="malformed_body":return "malformed_body",None
     if kind=="transport":return "transport_error",None
+    if text in ("discord_test_production_overlap","discord_shared_enabled_routes","discord_route_environment_invalid"):return "route_configuration_conflict",None
     if text.endswith("_not_configured") or text=="discord_not_configured_or_invalid":return "not_configured",None
     if text=="provider_response_too_large":return "malformed_body",None
     return "transport_or_malformed_body",None
@@ -134,6 +135,8 @@ class Ledger:
     def scan_advance(self,watch,version,coverage,attempted):
         if coverage["mode"]!="rotating":return
         nxt=coverage["cursor_start"]+attempted
+        # Cursor crossing is attempted coverage, not a verified complete scan. Preserve the existing
+        # timestamp for diagnostics, and expose the stronger full-scan marker separately.
         if nxt>=len(watch):self.set("last_full_rotation_at",iso(now()))
         self.set("scan_cursor",{"version":version,"index":nxt%len(watch)})
     def cycle_progress(self,cycle):

@@ -31,3 +31,6 @@ Record provider tier, API HTTP status (redacted), source timestamps, representat
 
 ## REV004 additional controls
 Keep G01–G20 OPEN pending external evidence. Verify expiring/revocable sessions and migration (G02); scanner heartbeat and concurrent scans (G06); closed-bar advisory/outbox, separate Discord and Android receipts (G10); aggregate exposure and loss gates (G18); owned paper cancellation, restart/recovery/reconciliation (G14–G17); provider/relay contracts, CI SHA and backup/restore (G01/G19). Closed local fixture checks are not live acceptance.
+
+## REV005 evidence addendum
+All G01–G20 remain OPEN unless an authorised operator supplies the evidence. REV005 fixes coverage, receipt accounting, route isolation, candidate starvation and verifies full deployment SHA; see REV005_RUNBOOK.md. No fixtures are production receipts.

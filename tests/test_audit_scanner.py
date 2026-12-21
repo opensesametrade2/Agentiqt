@@ -52,7 +52,7 @@ class Rotation(CycleFixture):
         self.assertEqual(seen,[["AAPL","GOOG"],["META","IBM"],["ORCL","AAPL"]])
         self.assertEqual({i["ticker"] for i in s.list()},{"AAPL","GOOG","META","IBM","ORCL"})
         c=s.scan_cycles()[0]
-        self.assertEqual((c["state"],c["configured"],c["scanned"],c["coverage"]["mode"],c["coverage"]["universe"]),("complete",2,2,"rotating",5))
+        self.assertEqual((c["state"],c["configured"],c["scanned"],c["coverage"]["mode"],c["coverage"]["universe"]),("rotating_complete",2,2,"rotating",5))
         self.assertIsNone(s.get("last_complete_scan"))                 # a chunk is never reported as a complete scan
         self.assertTrue(s.get("last_full_rotation_at"))
         self.assertEqual(s.status()["coverage"]["mode"],"rotating")
@@ -138,7 +138,7 @@ class PublishRecheck(LedgerFixture):
         again=Sends({"id":"2"})
         with patch("agentiqt.service.discord",again):s.scan()
         p=s.get("last_publish")
-        self.assertEqual((p["policy"],p["candidates"],p["sent"],p["suppressed"]),("top_2_per_scan_once_per_contract_per_day",1,0,{"already_alerted_today":1}))
+        self.assertEqual((p["policy"],p["candidates"],p["sent"],p["suppressed"]),("top_2_new_eligible_per_scan_once_per_contract_per_day",1,0,{"already_alerted_today":1}))
         self.assertEqual(p["cycle"],s.scan_cycles()[0]["id"]);self.assertEqual(again.messages,[])
         self.assertEqual(s.status()["last_publish"],p)
 

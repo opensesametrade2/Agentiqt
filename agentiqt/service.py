@@ -2,7 +2,7 @@ import os, json, sqlite3, threading, uuid, time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
-from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes, provider_states
+from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes, provider_states, route_environment
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category, config_version
@@ -10,6 +10,16 @@ class Service(Institutional,Ledger):
     def __init__(self,provider=None,db=None):
         self.api=provider or Alpaca()
         self.db=db or os.getenv("DB_FILE","/data/agentiqt.sqlite3")
+        # Reject use of an existing DB from another delivery environment BEFORE any migrations or reset.
+        env=route_environment()
+        if env=="invalid":raise Gate("invalid alert route environment")
+        if os.path.isfile(self.db):
+            from pathlib import Path
+            with sqlite3.connect(Path(self.db).resolve().as_uri()+"?mode=ro",uri=True,timeout=5) as prior:
+                tables={r[0] for r in prior.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                row=prior.execute("SELECT v FROM kv WHERE k='alert_environment'").fetchone() if "kv" in tables else None
+                if row and json.loads(row[0])!=env:raise Gate("alert environment mismatch; use a separate database")
+                if env=="test" and tables and not row:raise Gate("test environment requires a new isolated database")
         self.lock=threading.RLock();self.scan_lock=threading.Lock()
         self.limits=default_limits()
         self.watch=list(dict.fromkeys(x.strip().upper() for x in os.getenv("WATCHLIST","SPY,QQQ,AAPL,MSFT,NVDA,TSLA,AMZN,META,GOOGL").split(",") if x.strip()))
@@ -25,6 +35,17 @@ class Service(Institutional,Ledger):
         self.set("kill",True) # deliberate fail-closed restart
         self.init_institutional()
         self.init_ledger()
+        # Pin delivery environment per DB: a test deployment cannot consume production dedupe keys.
+        env=route_environment()
+        if env=="invalid":raise Gate("invalid alert route environment")
+        with self.conn() as c:
+            saved=c.execute("SELECT v FROM kv WHERE k='alert_environment'").fetchone()
+            if saved is not None and json.loads(saved[0])!=env:raise Gate("alert environment mismatch; use a separate database")
+            if saved is None:
+                if env=="test" and any(c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in ("alerts","advisory_events","outbox","tickets")):
+                    raise Gate("test environment requires a new isolated database")
+                c.execute("INSERT INTO kv VALUES('alert_environment',?)",(json.dumps(env),))
+            c.execute("PRAGMA user_version=5")
     def conn(self):
         c=sqlite3.connect(self.db,timeout=20);c.execute("PRAGMA journal_mode=WAL");return c
     def get(self,k,default=None):
@@ -38,10 +59,16 @@ class Service(Institutional,Ledger):
         with self.conn() as c:return [dict(zip(("at","kind","detail"),r)) for r in c.execute("select at,kind,detail from events order by id desc limit 100")]
     def list(self):
         with self.conn() as c:result=[json.loads(r[0]) for r in c.execute("select data from ideas")]
+        state=self.get("scan_state")
+        latest=self.last_coverage()
+        version=config_version(self.watch,self.limits)
         for i in result:
             age=(now()-parse(i["observed_at"])).total_seconds()
             i["stale"]=age>120 or age<0
-            i["actionable"]=i["qualified"] and not i["stale"] and self.get("scan_state")=="complete"
+            # Rotating chunks can inform the dashboard, never qualify an execution or a full-universe alert.
+            i["actionable"]=bool(i["qualified"] and not i["stale"] and state=="complete" and latest
+                                 and latest.get("mode")=="full" and latest["state"]=="complete"
+                                 and i.get("cycle_id")==latest["cycle"] and i.get("config_version")==version)
         return sorted(result,key=lambda i:(i["actionable"],(i["flow"] or {}).get("relative_volume",0)),reverse=True)
     def find(self,s):
         return next((x for x in self.list() if x["symbol"]==s),None)
@@ -56,7 +83,7 @@ class Service(Institutional,Ledger):
             cycle=self.cycle_begin(len(targets),coverage)
             if not rth(self.api.clock(),now()):
                 # Errors shown in status always belong to the latest cycle; older ones stay in scan_cycles.
-                self.set("scan_errors",[]);self.set("scan_state","outside_session");self.cycle_end(cycle,"outside_session");return
+                self.set("scan_errors",[]);self.set("scan_state","outside_session");self.cycle_end(cycle,"outside_session");self.set("last_publish",self.publish_summary(cycle.id,"outside_session"));return
             results=[];errors=[];attempted=[];budget=coverage["budget_seconds"];over_budget=False
             for ticker in targets:
                 started=self.mono()
@@ -66,11 +93,16 @@ class Service(Institutional,Ledger):
                     found=self.scan_one(ticker,limits)
                     for i in found:i["cycle_id"]=cycle.id;i["config_version"]=version
                     results.extend(found)
-                    cycle.ticker_ok(ticker,found,int(round((self.mono()-started)*1000)))
+                    finished=self.mono()
+                    cycle.ticker_ok(ticker,found,int(round((finished-started)*1000)))
                 except (ProviderError,ValueError,KeyError,TypeError,Gate) as e:
-                    category=cycle.ticker_failed(ticker,e,int(round((self.mono()-started)*1000)))
+                    finished=self.mono()
+                    category=cycle.ticker_failed(ticker,e,int(round((finished-started)*1000)))
                     errors.append({"ticker":ticker,"error":str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload","category":category})
                 self.cycle_progress(cycle)
+                # Check after the final ticker too; a slow final call must not become a complete scan.
+                if budget and finished-cycle.started_mono>budget:
+                    over_budget=True;break
             if over_budget:
                 # Never report coverage that did not happen: the symbols not reached are named, the cycle is partial.
                 skipped=[t for t in targets if t not in attempted]
@@ -88,11 +120,13 @@ class Service(Institutional,Ledger):
                 c.executemany("INSERT OR REPLACE INTO ideas VALUES(?,?)",[(i["symbol"],json.dumps(i,allow_nan=False)) for i in results])
             self.scan_advance(watch,version,coverage,len(attempted))
             self.set("scan_errors",errors);self.set("last_scan",iso())
-            self.set("scan_state","partial" if errors else "complete")
-            self.cycle_end(cycle,"partial" if errors else "complete")
-            self.event("scan",f"{len(results)} contracts evaluated; {len(errors)} ticker errors")
-            if not errors and rth(self.api.clock(),now()):
+            state="partial" if errors else "rotating_complete" if coverage["mode"]=="rotating" else "complete"
+            self.cycle_end(cycle,state)
+            self.set("scan_state",state)
+            self.event("scan",f"{len(results)} contracts evaluated; {len(errors)} ticker errors; {state}")
+            if state=="complete":
                 self.publish_alerts(cycle.id)
+            else:self.set("last_publish",self.publish_summary(cycle.id,state))
         except (ProviderError,Gate,ValueError,KeyError,TypeError) as e:
             detail=str(e) if isinstance(e,(ProviderError,Gate)) else "invalid_provider_payload"
             self.set("scan_state","error");self.event("scan_error",detail)
@@ -208,15 +242,27 @@ class Service(Institutional,Ledger):
         if not fresh_quote(q,t,self.limits["quote_age"]):return "stale_quote_at_publish",q.get("t")
         if spread(q)>self.limits["spread"]:return "spread_at_publish",q.get("t")
         return None,q.get("t")
+    @staticmethod
+    def publish_summary(cycle_id=None,state="ready"):
+        return {"at":iso(),"cycle":cycle_id,"policy":"top_2_new_eligible_per_scan_once_per_contract_per_day",
+                "state":state,"candidates":0,"attempted":0,"delivered":0,"unknown":0,"sent":0,"suppressed":{}}
     def publish_alerts(self,cycle_id=None):
-        if os.getenv("DISCORD_ENABLED","false").lower()!="true":return
-        day=now().astimezone(ET).date().isoformat()
-        # Routing policy (unchanged): the two best-ranked ideas of THIS scan are the only candidates, and a
-        # contract is announced once per day. Every candidate that is not sent gets a named reason below.
-        summary={"at":iso(),"cycle":cycle_id,"policy":"top_2_per_scan_once_per_contract_per_day","candidates":0,"sent":0,"suppressed":{}}
+        latest=self.last_coverage()
+        cycle_id=cycle_id or (latest or {}).get("cycle")
+        summary=self.publish_summary(cycle_id)
         def suppress(reason):summary["suppressed"][reason]=summary["suppressed"].get(reason,0)+1
         try:
-            for i in self.list()[:2]:
+            if os.getenv("DISCORD_ENABLED","false").lower()!="true":
+                summary["state"]="disabled";return
+            if self.get("alert_environment")!=route_environment():
+                summary["state"]="environment_mismatch";return
+            if self.get("scan_state")!="complete" or not latest or latest["state"]!="complete" or latest.get("mode")!="full" or latest["cycle"]!=cycle_id:
+                summary["state"]="incomplete_coverage";return
+            day=now().astimezone(ET).date().isoformat()
+            # Existing rank order unchanged, but skip already-alerted or stale contracts rather than starving
+            # lower-ranked valid candidates. At most TWO network attempts per complete cycle, not per day.
+            for i in self.list():
+                if summary["attempted"]>=2:break
                 summary["candidates"]+=1
                 if not i["actionable"]:suppress("not_actionable");continue
                 if not rth(self.api.clock(),now()):suppress("outside_session");break
@@ -224,21 +270,28 @@ class Service(Institutional,Ledger):
                 if self.alert_exists(k):suppress("already_alerted_today");continue
                 reason,quote_at=self.publish_recheck(i)
                 if reason:suppress(reason);continue
-                # One logical alert per day per contract: an existing row in ANY state is never sent again.
                 if not self.alert_begin(k):suppress("already_alerted_today");continue
+                summary["attempted"]+=1
                 try:
-                    receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | quote {quote_at} | NOT a buy/sell instruction; direction/identity unknown.")   # default route: flow
+                    receipt=discord(f"AgentIQT | OBSERVED OPTION ACTIVITY — {i['symbol']} | {i['flow']['relative_volume']:.2f}× prior median daily volume | gross premium estimate ${i['flow']['gross_premium_estimate']:,.0f} | observed {i['observed_at']} | quote {quote_at} | NOT a buy/sell instruction; direction/identity unknown.")
                     state,why=self.alert_resolve(k,receipt=receipt)
                 except ProviderError as e:state,why=self.alert_resolve(k,error=e)
-                summary["sent"]+=1
+                if state=="delivered":summary["delivered"]+=1
+                else:summary["unknown"]+=1
+                summary["sent"]=summary["delivered"]  # backwards compatible name, now receipt-confirmed only
                 self.event("alert",k+" "+state+(" "+why if why else ""))
+            summary["state"]="complete"
+        except (ProviderError,Gate,ValueError,KeyError,TypeError):
+            summary["state"]="publish_error"
+            raise
         finally:self.set("last_publish",summary)
     def status(self):
+        providers=provider_states()
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
-           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"stock_consolidated":getattr(self.api,"stock_feed",None)=="sip","options":"opra"},
-           "providers":provider_states(),"ai_usage":self.ai_usage(),
-           "configured":{k:bool(os.getenv(v)) for k,v in {"data":"ALPACA_DATA_KEY","broker":"ALPACA_BROKER_KEY","news":"FMP_API_KEY","ai":"OPENAI_API_KEY","discord":"DISCORD_WEBHOOK_URL"}.items()},
-           "live_manual_enabled":self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
+           "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"alert_environment":self.get("alert_environment"),"build_sha":os.getenv("BUILD_SHA","unknown"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"stock_consolidated":getattr(self.api,"stock_feed",None)=="sip","options":"opra"},
+           "providers":providers,"ai_usage":self.ai_usage(),
+           "configured":{k:providers[k]["config"]=="configured" for k in ("data","broker","news","ai","discord")},
+           "live_manual_enabled":not observation_only() and self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
     def last_coverage(self):
         last=next((c for c in self.scan_cycles(5) if c["state"]!="running"),None)

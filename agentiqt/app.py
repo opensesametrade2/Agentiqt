@@ -108,7 +108,7 @@ def errors_js():return FileResponse(BASE/"errors.js",media_type="application/jav
 @app.get("/style.css")
 def css():return FileResponse(BASE/"style.css",media_type="text/css")
 @app.get("/healthz")
-def health():return {"process":"ready" if svc else "starting","build_sha":os.getenv("BUILD_SHA","unknown"),"revision":"REV004"}
+def health():return {"process":"ready" if svc else "starting","build_sha":os.getenv("BUILD_SHA","unknown"),"revision":"REV005"}
 @app.get("/api/operations",dependencies=[Depends(authorized)])
 def operations():return svc.health()
 @app.get("/api/status",dependencies=[Depends(authorized)])
@@ -192,7 +192,8 @@ def advisory_scan():
     if not advisory_lock.acquire(False):raise Gate("advisory scan already running")
     try:
         result=svc.scan_advisory()
-        svc.deliver_advisories()
+        # Queue only; the separately authorised scheduled worker is the only delivery path.
+        svc.outbox_backfill()
         return result
     finally:advisory_lock.release()
 

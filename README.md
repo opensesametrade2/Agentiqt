@@ -1,3 +1,7 @@
+# REV005 production completion
+
+See [REV005_RUNBOOK.md](REV005_RUNBOOK.md) for the current controlled release and live acceptance. REV003/REV004 notes below are historical; preserve existing integrations and execution locks.
+
 # AgentIQT REV004 — current revision
 
 REV004 is the deployed revision. Sign-in is by **email and password** (`ADMIN_USERNAME` + `ADMIN_PASSWORD_HASH`,

@@ -2,7 +2,7 @@
 import os, json, hashlib, hmac, urllib.parse
 from datetime import timedelta
 from .core import now, iso, parse, number
-from .providers import ProviderError, request, discord, observed
+from .providers import ProviderError, request, discord, observed, route_environment
 
 CHANNELS=("discord","android","alerthubpro","orderiqt")
 class Receipt(str):
@@ -17,6 +17,9 @@ def _relay(channel,event):
         receipt=discord(f"AgentIQT ADVISORY | {event['symbol']} {event['side']} | completed daily bar {event['bar_date']} | no execution authority","advisory")
         if not isinstance(receipt,dict) or not receipt.get("id"): raise ProviderError("discord_receipt_missing")
         return Receipt(receipt["id"])
+    # Non-Discord relays are production-only until a real independent test receiver is separately configured.
+    # Test mode must never leak events into a production downstream service.
+    if route_environment()!="production":raise ProviderError("relay_test_route_not_configured")
     prefix=channel.upper()
     endpoint=os.getenv(prefix+"_RELAY_URL","")
     secret=os.getenv(prefix+"_RELAY_SECRET","")

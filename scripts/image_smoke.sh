@@ -3,7 +3,7 @@
 # Checks: non-root user, one worker, health + build sha, UI assets, private API closed, fixture login works,
 # observation-only lock is on. Used by CI and runnable locally: bash scripts/image_smoke.sh
 set -euo pipefail
-sha=$(git rev-parse --short HEAD 2>/dev/null || echo fixture)
+sha=$(git rev-parse HEAD 2>/dev/null || echo fixture)
 tag=agentiqt-smoke:$sha; name=agentiqt-smoke-$$; port=${SMOKE_PORT:-18488}
 docker build -q --build-arg BUILD_SHA="$sha" -t "$tag" . >/dev/null
 cleanup(){ docker rm -f "$name" >/dev/null 2>&1 || true; }
@@ -16,7 +16,7 @@ base=http://127.0.0.1:$port
 for i in $(seq 1 40); do curl -fsS --max-time 2 "$base/healthz" >/dev/null 2>&1 && break; sleep 0.5; done
 health=$(curl -fsS --max-time 5 "$base/healthz")
 echo "healthz: $health"
-echo "$health" | python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["process"]=="ready" and r["revision"]=="REV004" and r["build_sha"]==sys.argv[1],r' "$sha"
+echo "$health" | python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["process"]=="ready" and r["revision"]=="REV005" and r["build_sha"]==sys.argv[1],r' "$sha"
 user=$(docker exec "$name" id -u </dev/null); test "$user" != 0 || { echo "container runs as root" >&2; exit 1; }
 cmd=$(docker inspect --format '{{json .Config.Cmd}}' "$name"); echo "$cmd" | grep -q '"--workers","1"' || { echo "not a single worker: $cmd" >&2; exit 1; }
 for asset in / /app.js /errors.js /style.css; do test "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$base$asset")" = 200 || { echo "asset $asset missing" >&2; exit 1; }; done
