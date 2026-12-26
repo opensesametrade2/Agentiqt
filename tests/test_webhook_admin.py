@@ -95,5 +95,5 @@ class WebhookApi(unittest.TestCase):
                 self.assertEqual(g.json()["routes"]["flow"]["stored"],True)
                 self.assertNotIn("token-FIXTURE",g.text)
                 self.assertEqual(c.post("/api/webhooks",headers=h,json={"route":"flow","url":"junk"}).status_code,409)
-                self.assertIn("Discord webhooks",c.get("/").text)
+                self.assertIn("Discord webhooks",c.get("/login").text)   # workspace markup lives at /login; / is the landing page
 if __name__=="__main__":unittest.main()

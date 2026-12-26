@@ -118,6 +118,25 @@ class FlowService(ServiceFixture):
         summary=self.s.status()["market_flow"]
         self.assertEqual((summary["enabled"],summary["state"],summary["counts"]["hot_contract"]),(True,"complete",1))
         self.assertEqual([e["kind"] for e in self.s.events()][0],"flow_scan")
+    def test_holiday_zero_day_falls_back_to_the_previous_day_with_data(self):
+        # Provider reported 2026-12-25 (holiday) as last trading day with zero signals everywhere;
+        # the scan must step back and show the most recent day that HAS data, labelled honestly.
+        self.flagged()
+        def by_day(c,d):return [{"ticker":"NBIS","signalCategory":c,"premium":1}] if d=="2026-12-23" else []
+        with patch("agentiqt.service.flow_last_trading_day",return_value={"date":"2026-12-25","weekday":"Friday"}),\
+             patch("agentiqt.service.flow_signals",side_effect=by_day):
+            out=self.s.scan_flow()
+        self.assertEqual((out["state"],out["requested_day"],out["trading_day"],out["fallback_days"]),("complete","2026-12-25","2026-12-23",2))
+        self.assertEqual(out["categories"]["hot_contract"][0]["ticker"],"NBIS")
+    def test_truly_empty_market_stops_after_bounded_fallback(self):
+        self.flagged()
+        calls=[]
+        with patch("agentiqt.service.flow_last_trading_day",return_value={"date":"2026-12-25","weekday":"Friday"}),\
+             patch("agentiqt.service.flow_signals",side_effect=lambda c,d:(calls.append(d),[])[1]):
+            out=self.s.scan_flow()
+        self.assertEqual((out["state"],out["trading_day"]),("complete","2026-12-21"))   # 25 - 4 bounded steps
+        self.assertNotIn("fallback_days",out)
+        self.assertEqual(len(set(calls)),5)
     def test_partial_and_total_failure_are_reported_honestly(self):
         self.flagged()
         def flaky(c,d):
@@ -172,5 +191,5 @@ class FlowApi(unittest.TestCase):
                 self.assertEqual(c.get("/api/flow").status_code,401)
                 self.assertEqual(c.get("/api/flow",headers=h).json(),{"enabled":False,"state":"disabled"})
                 self.assertEqual(c.post("/api/flow-scan",headers=h).status_code,409)   # Gate: disabled
-                self.assertIn("Market-wide option flow",c.get("/").text)
+                self.assertIn("Market-wide option flow",c.get("/login").text)   # workspace markup lives at /login; / is the landing page
 if __name__=="__main__":unittest.main()

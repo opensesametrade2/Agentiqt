@@ -19,27 +19,13 @@
 
 <header><div class="brand"><span class="logo">A</span><div>AgentIQT <small>REV006 · Operations workspace</small></div></div><div id="status" role="status">Sign in to connect</div></header>
 
-<main><section id="login" class="login">
-<div class="hero"><div>
-<div class="eyebrow">Institutional option flow</div>
-<h1>Watch the whole market's <em>option flow</em>, with every claim audited.</h1>
-<p class="lead">AgentIQT scans option chains against prior full sessions, pulls market-wide block and sweep signals, writes an AI research dossier per contract, and delivers alerts with real receipts. Observation first: nothing here routes an order on its own.</p>
-<ul class="facts"><li><b>100%</b><span>alerts receipt-verified</span></li><li><b>4</b><span>independent AI research agents</span></li><li><b>0</b><span>unattended orders, by design</span></li></ul>
-</div>
-<div class="authcard">
+<main><section id="login" class="login auth-only">
+<div class="authwrap"><div class="authcard">
 <div class="eyebrow">Server workspace</div><h2>Sign in</h2><p>Connect your authorized server workspace. No market fixtures are shown.</p>
 <form id="loginForm"><label for="username">Email<input id="username" name="username" autocomplete="username" required></label><label for="password">Password<input id="password" name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button></form>
 <p id="loginMsg" role="alert"></p>
+<p class="authfoot"><a href="/">← Back to the overview</a></p>
 </div></div>
-<div class="features">
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-globe"/></svg></div><h3>Market-wide flow signals</h3><p>Hot contracts, unusual options and stock volume across the whole market for the last trading day — not just a hand-typed watchlist.</p></div>
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-pulse"/></svg></div><h3>Relative-volume scanner</h3><p>Each contract is measured against its own median full sessions, with delta, spread, open-interest and freshness gates stated per row.</p></div>
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-ai"/></svg></div><h3>Four-agent research</h3><p>SCOUT, FLOW, ATLAS and GUARD each explain one dimension of the evidence. AI explains — it never authorizes.</p></div>
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-shield"/></svg></div><h3>Observation-first broker</h3><p>Kill switch, recovery mode and an execution guard at the lowest adapter boundary. Live routing stays locked unless explicitly armed.</p></div>
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-hook"/></svg></div><h3>Receipt-verified delivery</h3><p>Every Discord alert is resolved to a message id and HTTP status in a durable ledger. No receipt, no "delivered".</p></div>
-<div class="feature"><div class="glyph"><svg class="i lg"><use href="#ic-activity"/></svg></div><h3>Full audit trail</h3><p>Scan cycles, rejection reasons, provider health and configuration changes are all recorded and visible in the workspace.</p></div>
-</div>
-<div class="landfoot"><span>AgentIQT — independent research tooling. Not investment advice; direction and institutional identity are never inferred.</span><span>Observation-only by default.</span></div>
 </section>
 
 <div id="workspace" hidden><div class="heading"><div><h1>Market command center</h1><p id="watchlist"></p></div><div class="actions"><button id="scan"><svg class="i"><use href="#ic-scan"/></svg>Scan now</button><button id="refresh" class="secondary"><svg class="i"><use href="#ic-refresh"/></svg>Refresh</button><button id="logout" class="secondary"><svg class="i"><use href="#ic-out"/></svg>Sign out</button></div></div>

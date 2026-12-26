@@ -221,13 +221,27 @@ class Service(Institutional,Ledger):
         return max(900,3*Service.flow_interval())
     def scan_flow(self):
         if not flow_enabled():raise Gate("flow signals disabled")
-        out={"at":iso(now()),"trading_day":None,"categories":{},"errors":{}}
-        try:
-            out["trading_day"]=flow_last_trading_day()["date"]
+        out={"at":iso(now()),"trading_day":None,"requested_day":None,"categories":{},"errors":{}}
+        def fetch(day):
+            cats={};errs={}
             for category in FLOW_CATEGORIES:
-                try:out["categories"][category]=flow_signals(category,out["trading_day"])
-                except ProviderError as e:out["errors"][category]=str(e)
-        except ProviderError as e:out["errors"]["trading_day"]=str(e)
+                try:cats[category]=flow_signals(category,day)
+                except ProviderError as e:errs[category]=str(e)
+            return cats,errs
+        try:
+            day=flow_last_trading_day()["date"];out["requested_day"]=day
+            cats,errs=fetch(day)
+            # The provider sometimes reports a holiday as the last trading day (e.g. 25 Dec: zero signals
+            # in every category). Step back one calendar day at a time, at most 4, until a day has data.
+            # The label stays honest: trading_day is the day actually shown, requested_day what was asked.
+            from datetime import date as _date
+            steps=0
+            while not errs and not any(cats.values()) and steps<4:
+                day=( _date.fromisoformat(day)-timedelta(days=1)).isoformat();steps+=1
+                cats,errs=fetch(day)
+            out["trading_day"]=day;out["categories"]=cats;out["errors"]=errs
+            if steps and any(cats.values()):out["fallback_days"]=steps
+        except (ProviderError,ValueError) as e:out["errors"]["trading_day"]=str(e) if isinstance(e,ProviderError) else "flow_shape"
         out["state"]="complete" if not out["errors"] else "partial" if out["categories"] else "error"
         self.set("flow_signals",out)
         self.event("flow_scan",f"{sum(len(v) for v in out['categories'].values())} market-wide signals; {out['state']}")

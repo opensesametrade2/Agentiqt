@@ -103,7 +103,9 @@ async def gate_error(req,e):return JSONResponse({"detail":str(e)},status_code=40
 async def provider_error(req,e):return JSONResponse({"detail":str(e)},status_code=503)
 BASE=Path(__file__).resolve().parent.parent/"web"
 @app.get("/")
-def index():return FileResponse(BASE/"index.html")
+def index():return FileResponse(BASE/"landing.html")
+@app.get("/login")
+def login_page():return FileResponse(BASE/"index.html")
 @app.get("/app.js")
 def js():return FileResponse(BASE/"app.js",media_type="application/javascript")
 @app.get("/errors.js")
