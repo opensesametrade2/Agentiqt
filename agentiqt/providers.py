@@ -293,23 +293,43 @@ def _parse_discord_url(raw):
         return u if ok else None
     except ValueError:return None
 DISCORD_TEST_ROUTES={"flow":"DISCORD_WEBHOOK_URL_FLOW_TEST","advisory":"DISCORD_WEBHOOK_URL_ADVISORY_TEST"}
+# ---- operator-stored webhooks (REV006). The Service registers a reader over its kv table so a webhook
+# pasted in the admin UI takes effect without a restart. Resolution per route: the DEDICATED env var always
+# wins (prod override), then the stored value, then the shared legacy env fallback. The raw URL never leaves
+# this module: every surface shows only the fingerprint from discord_routes().
+_WEBHOOK_STORE={"get":None}
+def register_webhook_store(get):_WEBHOOK_STORE["get"]=get
+def stored_webhook(environment,route):
+    get=_WEBHOOK_STORE["get"]
+    if not get:return None
+    try:v=get(environment,route)
+    except Exception:return None     # a broken store must never break alerting: fall back to env
+    return v if isinstance(v,str) and v else None
 def _discord_url(route):
-    dedicated=DISCORD_ROUTES[route]
-    # Test is never a prefix on a production URL: it requires its own explicit webhook.
-    if route_environment()=="test":
-        name=DISCORD_TEST_ROUTES[route]
-    else:name=dedicated if os.environ.get(dedicated) else "DISCORD_WEBHOOK_URL"
-    raw=os.environ.get(name,"");u=_parse_discord_url(raw)
+    env=route_environment()
+    dedicated=(DISCORD_TEST_ROUTES if env=="test" else DISCORD_ROUTES)[route]
+    if os.environ.get(dedicated):name,raw=dedicated,os.environ[dedicated]
+    else:
+        stored=stored_webhook(env,route)
+        # Test is never a prefix on a production URL: it requires its own explicit webhook (env or stored).
+        if stored:name,raw="stored:"+route,stored
+        elif env=="test":name,raw=dedicated,""
+        else:name,raw="DISCORD_WEBHOOK_URL",os.environ.get("DISCORD_WEBHOOK_URL","")
+    u=_parse_discord_url(raw)
     return name,raw,u
 def _webhook_id(raw):
     u=_parse_discord_url(raw)
     return u.path.split("/")[3] if u else None
 def discord_environment_overlap(route):
-    """Block reuse of any production webhook ID in test or vice versa, even with different tokens."""
+    """Block reuse of any production webhook ID in test or vice versa, even with different tokens.
+    Stored webhooks of the OTHER environment count the same as its env vars."""
     _,_,u=_discord_url(route)
     if not u:return False
-    other=("DISCORD_WEBHOOK_URL",*DISCORD_ROUTES.values()) if route_environment()=="test" else tuple(DISCORD_TEST_ROUTES.values())
-    return u.path.split("/")[3] in {_webhook_id(os.getenv(name,"")) for name in other}
+    this_env=route_environment();other_env="production" if this_env=="test" else "test"
+    other=("DISCORD_WEBHOOK_URL",*DISCORD_ROUTES.values()) if this_env=="test" else tuple(DISCORD_TEST_ROUTES.values())
+    ids={_webhook_id(os.getenv(name,"")) for name in other}
+    ids|={_webhook_id(stored_webhook(other_env,r) or "") for r in DISCORD_ROUTES}
+    return u.path.split("/")[3] in ids-{None}
 def route_environment():
     v=os.getenv("ALERT_ROUTE_ENVIRONMENT","production").strip().lower()
     return v if v in {"test","production"} else "invalid"

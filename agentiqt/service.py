@@ -3,7 +3,8 @@ from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
 from .providers import (Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes,
-                        provider_states, route_environment, flow_enabled, flow_last_trading_day, flow_signals, FLOW_CATEGORIES)
+                        provider_states, route_environment, flow_enabled, flow_last_trading_day, flow_signals, FLOW_CATEGORIES,
+                        register_webhook_store, _parse_discord_url, DISCORD_ROUTES)
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category, config_version
@@ -36,6 +37,8 @@ class Service(Institutional,Ledger):
         self.set("kill",True) # deliberate fail-closed restart
         self.init_institutional()
         self.init_ledger()
+        # REV006: webhooks pasted in the admin UI resolve without a restart. Env vars still override (providers).
+        register_webhook_store(lambda environment,route:self.get(f"webhook:{environment}:{route}"))
         # Pin delivery environment per DB: a test deployment cannot consume production dedupe keys.
         env=route_environment()
         if env=="invalid":raise Gate("invalid alert route environment")
@@ -173,6 +176,37 @@ class Service(Institutional,Ledger):
             idea=qualify(s,snap,meta,bars.get(s,[]),stock,at,limits)
             idea["underlying_quote_at"]=uq["t"];out.append(idea)
         return out
+    # ---- REV006 operator-stored Discord webhooks. The URL is written once into kv and never read back out
+    # whole: every response and event carries only the redacted route report from discord_routes().
+    def set_webhook(self,route,url):
+        if route not in DISCORD_ROUTES:raise Gate("unknown webhook route")
+        env=route_environment()
+        if env=="invalid":raise Gate("invalid alert route environment")
+        url=(url or "").strip()
+        if url and not _parse_discord_url(url):raise Gate("invalid Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)")
+        self.set(f"webhook:{env}:{route}",url or None)
+        report=discord_routes()[route]
+        if url and report["environment_overlap"]:
+            self.set(f"webhook:{env}:{route}",None)
+            raise Gate("stored webhook rejected: environment overlap with the other alert environment")
+        if url and (report["state"]!="configured" or report["source"]!="stored:"+route):
+            # The env var overrides what was just stored: say so instead of letting the save look dead.
+            self.set(f"webhook:{env}:{route}",None)
+            raise Gate("an environment variable overrides this route; unset it to manage the webhook here")
+        self.event("webhook_config",f"{route} {'set' if url else 'cleared'} fingerprint={report['fingerprint']}")
+        return self.webhook_status()
+    def webhook_status(self):
+        env=route_environment()
+        routes=discord_routes()
+        for route,r in routes.items():r["stored"]=bool(self.get(f"webhook:{env}:{route}"))
+        return {"environment":env,"routes":routes}
+    def webhook_test(self,route):
+        """One [TEST]-labelled message through the real resolved webhook. Receipt or honest error, never both."""
+        if route not in DISCORD_ROUTES:raise Gate("unknown webhook route")
+        r=discord(f"AgentIQT webhook test | route {route} | {iso(now())} | configuration check only, not market data.",route)
+        receipt=str((r or {}).get("id","")) or None
+        self.event("webhook_test",f"{route} delivered receipt={receipt}")
+        return {"route":route,"state":"delivered" if receipt else "sent_no_receipt","receipt_id":receipt}
     # ---- REV006 market-wide option flow (usstockradar). Supplemental observations ONLY: it never
     # qualifies a contract, never publishes an alert and never touches execution or the Alpaca scan.
     # Coverage is the provider's whole market, not the watchlist, so the view is not bounded by WATCHLIST.

@@ -132,6 +132,17 @@ def broker():return svc.broker_view()
 def flow():return svc.flow_view()
 @app.post("/api/flow-scan",dependencies=[Depends(operator)])
 def flow_scan():return svc.scan_flow()
+@app.get("/api/webhooks",dependencies=[Depends(operator)])
+def webhooks():return svc.webhook_status()
+class Webhook(BaseModel):
+    route:str=Field(min_length=1,max_length=16)
+    url:str=Field(default="",max_length=400)
+@app.post("/api/webhooks",dependencies=[Depends(operator)])
+def webhook_set(r:Webhook):return svc.set_webhook(r.route,r.url)
+class WebhookTest(BaseModel):
+    route:str=Field(min_length=1,max_length=16)
+@app.post("/api/webhooks/test",dependencies=[Depends(operator)])
+def webhook_test(r:WebhookTest):return svc.webhook_test(r.route)
 @app.post("/api/scan",dependencies=[Depends(operator)])
 def scan():svc.scan();return svc.status()
 class Research(BaseModel):
