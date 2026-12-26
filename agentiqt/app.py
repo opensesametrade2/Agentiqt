@@ -106,6 +106,8 @@ BASE=Path(__file__).resolve().parent.parent/"web"
 def index():return FileResponse(BASE/"landing.html")
 @app.get("/login")
 def login_page():return FileResponse(BASE/"index.html")
+@app.get("/legal")
+def legal_page():return FileResponse(BASE/"legal.html")
 @app.get("/app.js")
 def js():return FileResponse(BASE/"app.js",media_type="application/javascript")
 @app.get("/errors.js")

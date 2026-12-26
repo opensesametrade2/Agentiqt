@@ -10,6 +10,8 @@ class API(unittest.TestCase):
                 self.assertEqual(c.get("/").status_code,200)
                 self.assertIn("AgentIQT",c.get("/").text)
                 self.assertEqual(c.get("/app.js").status_code,200)
+                self.assertIn("Privacy policy",c.get("/legal").text)
+                self.assertIn("Privacy policy",c.get("/").text)   # landing footer links to legal
                 self.assertEqual(c.get("/style.css").status_code,200)
                 self.assertEqual(c.get("/api/status").status_code,401)
                 self.assertEqual(c.post("/api/kill",json={"enabled":False}).status_code,401)
