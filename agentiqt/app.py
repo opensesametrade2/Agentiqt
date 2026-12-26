@@ -110,6 +110,8 @@ def js():return FileResponse(BASE/"app.js",media_type="application/javascript")
 def errors_js():return FileResponse(BASE/"errors.js",media_type="application/javascript")
 @app.get("/style.css")
 def css():return FileResponse(BASE/"style.css",media_type="text/css")
+@app.get("/icon.svg")
+def icon():return FileResponse(BASE/"icon.svg",media_type="image/svg+xml")
 @app.get("/healthz")
 def health():return {"process":"ready" if svc else "starting","build_sha":os.getenv("BUILD_SHA","unknown"),"revision":"REV005"}
 @app.get("/api/operations",dependencies=[Depends(authorized)])
