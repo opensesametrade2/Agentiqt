@@ -1,5 +1,5 @@
 """Server-side adapters. Fixed API origins, no secrets in logs, no auto retry of writes."""
-import hashlib, json, os, threading, time, urllib.request, urllib.parse, urllib.error
+import hashlib, json, os, re, threading, time, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta, timezone
 class ProviderError(RuntimeError): pass
 def _failed(message,http_status=None,kind=None):
@@ -71,7 +71,7 @@ def observed(name,call):
     except ProviderError as e:note(name,e);raise
     note(name);return result
 REQUIRED={"data":("ALPACA_DATA_KEY","ALPACA_DATA_SECRET"),"broker":("ALPACA_BROKER_KEY","ALPACA_BROKER_SECRET","EXPECTED_BROKER_ACCOUNT_ID"),
-          "news":("FMP_API_KEY",),"ai":("OPENAI_API_KEY","OPENAI_MODEL"),"android":("ANDROID_RELAY_URL","ANDROID_RELAY_SECRET"),
+          "news":("FMP_API_KEY",),"ai":("OPENAI_API_KEY","OPENAI_MODEL"),"flow_data":("OW_API_KEY",),"android":("ANDROID_RELAY_URL","ANDROID_RELAY_SECRET"),
           "alerthubpro":("ALERTHUBPRO_RELAY_URL","ALERTHUBPRO_RELAY_SECRET"),"orderiqt":("ORDERIQT_RELAY_URL","ORDERIQT_RELAY_SECRET"),
           "ibkr":("IBKR_READONLY_RELAY_URL","IBKR_READONLY_RELAY_SECRET")}
 def provider_states():
@@ -183,6 +183,61 @@ def _news(ticker):
     r=request("https://financialmodelingprep.com","/stable/news/stock",{"symbols":ticker,"limit":5,"apikey":key})
     if not isinstance(r,list): raise ProviderError("news_shape")
     return [{k:str(x.get(k,""))[:600] for k in ("title","publishedDate","publisher","url")} for x in r[:5] if isinstance(x,dict)]
+# ---- usstockradar market-wide option flow (REV006). Read-only JSON-RPC over POST /mcp.
+# The key lives ONLY in OW_API_KEY; it is never logged, stored or echoed. Every tool used here is a
+# pure read, but the transport is POST so request() makes exactly ONE attempt: a 429 or outage is
+# surfaced honestly as a ProviderError (flow_data goes 'degraded'), never papered over with a retry.
+FLOW_BASE_DEFAULT="https://usstockradar.com"
+FLOW_CATEGORIES=("hot_contract","unusual_options_volume","unusual_stock_volume")
+# Whitelist per signal: bounded, display-safe fields only. Unknown fields are dropped, strings truncated.
+FLOW_FIELDS=("ticker","signalCategory","timestamp","sentiment","premium","spot","strike","expiry","type","side",
+             "tradeType","volOiRatio","openInterest","volume","dte","qualityScore","qualityTier","impliedVolatility",
+             "price","priceChange","relVolumeRatio","companyName","marketRegime","title")
+def flow_enabled():return os.getenv("FLOW_SIGNALS_ENABLED","false").strip().lower()=="true"
+def flow_base():return (os.getenv("OW_API_URL") or FLOW_BASE_DEFAULT).rstrip("/")
+def flow_limit():
+    try:v=int(os.getenv("FLOW_SIGNALS_LIMIT","30"))
+    except ValueError:v=30
+    return v if 1<=v<=100 else 30
+def flow_call(tool,arguments=None):
+    """One MCP tools/call. Returns the tool's decoded JSON payload (a dict)."""
+    key=os.getenv("OW_API_KEY")
+    if not key:raise ProviderError("flow_data_not_configured")
+    body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments or {}}}
+    headers={"Authorization":"Bearer "+key,"Accept":"application/json, text/event-stream"}
+    r=observed("flow_data",lambda:request(flow_base(),"/mcp",headers=headers,body=body))
+    if not isinstance(r,dict) or "error" in r:raise ProviderError("flow_rpc_error")
+    result=r.get("result") or {}
+    if result.get("isError"):raise ProviderError("flow_tool_error")
+    content=result.get("content") or []
+    text=content[0].get("text") if content and isinstance(content[0],dict) else None
+    if not isinstance(text,str):raise ProviderError("flow_shape")
+    try:payload=json.loads(text)
+    except ValueError:raise ProviderError("flow_shape") from None
+    if not isinstance(payload,dict):raise ProviderError("flow_shape")
+    return payload
+def _flow_signal(x):
+    out={}
+    for k in FLOW_FIELDS:
+        v=x.get(k)
+        if isinstance(v,str):v=v[:200]
+        if v is not None:out[k]=v
+    return out
+def flow_last_trading_day():
+    """{'date':'YYYY-MM-DD'} from the provider's own calendar; the format is verified, not assumed."""
+    p=flow_call("get_last_trading_day")
+    date=str(p.get("date",""))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",date):raise ProviderError("flow_shape")
+    return {"date":date,"weekday":str(p.get("weekday",""))[:12]}
+def flow_signals(category,date,limit=None,ticker=None):
+    """Market-wide signals for one category and trading day. Whitelisted fields only."""
+    if category not in FLOW_CATEGORIES:raise ProviderError("flow_bad_category")
+    args={"category":category,"date":date,"limit":limit or flow_limit()}
+    if ticker:args["ticker"]=ticker
+    p=flow_call("get_signals",args)
+    signals=p.get("signals")
+    if not isinstance(signals,list):raise ProviderError("flow_shape")
+    return [_flow_signal(x) for x in signals if isinstance(x,dict)]
 AI_INPUT_LIMIT=60000
 # The AI base URL is configurable so a provider other than OpenAI can serve the
 # agents. OpenAI answers the Responses API (/v1/responses); most compatible

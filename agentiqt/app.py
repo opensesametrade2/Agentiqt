@@ -51,6 +51,9 @@ async def lifespan(app):
             try:svc.scan_advisory()
             finally:advisory_lock.release()
         tasks.append(asyncio.create_task(supervised_loop(svc,"advisory",run_advisory,300)))
+    if os.getenv("FLOW_SIGNALS_ENABLED","false").lower()=="true":
+        # REV006 market-wide flow view (usstockradar). Read-only, supplemental; its failure never touches the scanner.
+        tasks.append(asyncio.create_task(supervised_loop(svc,"flow",svc.scan_flow,svc.flow_interval())))
     if advisory_scan or svc.delivery_authorised():
         # Delivery is its own bounded worker: a 300 s scan cadence can no longer starve a 300 s TTL.
         # It always runs the backfill/expiry bookkeeping; it SENDS only when ADVISORY_DELIVERY_ENABLED=true.
@@ -125,6 +128,10 @@ def alert_ledger():return svc.alert_ledger()
 def tickets():return svc.tickets()
 @app.get("/api/broker",dependencies=[Depends(authorized)])
 def broker():return svc.broker_view()
+@app.get("/api/flow",dependencies=[Depends(authorized)])
+def flow():return svc.flow_view()
+@app.post("/api/flow-scan",dependencies=[Depends(operator)])
+def flow_scan():return svc.scan_flow()
 @app.post("/api/scan",dependencies=[Depends(operator)])
 def scan():svc.scan();return svc.status()
 class Research(BaseModel):

@@ -2,7 +2,8 @@ import os, json, sqlite3, threading, uuid, time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from .core import *
-from .providers import Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes, provider_states, route_environment
+from .providers import (Alpaca, ProviderError, ExecutionDisabled, observation_only, news, analysis, discord, discord_routes,
+                        provider_states, route_environment, flow_enabled, flow_last_trading_day, flow_signals, FLOW_CATEGORIES)
 class Gate(RuntimeError): pass
 from .institutional import Institutional
 from .ledger import Ledger, scan_error_category, config_version
@@ -172,6 +173,50 @@ class Service(Institutional,Ledger):
             idea=qualify(s,snap,meta,bars.get(s,[]),stock,at,limits)
             idea["underlying_quote_at"]=uq["t"];out.append(idea)
         return out
+    # ---- REV006 market-wide option flow (usstockradar). Supplemental observations ONLY: it never
+    # qualifies a contract, never publishes an alert and never touches execution or the Alpaca scan.
+    # Coverage is the provider's whole market, not the watchlist, so the view is not bounded by WATCHLIST.
+    @staticmethod
+    def flow_interval():
+        try:v=int(os.getenv("FLOW_SCAN_INTERVAL_SECONDS","300"))
+        except ValueError:v=300
+        return v if 120<=v<=3600 else 300
+    @staticmethod
+    def flow_ttl():
+        """Seconds after which a stored flow scan is labelled stale (at least two missed refresh intervals)."""
+        return max(900,3*Service.flow_interval())
+    def scan_flow(self):
+        if not flow_enabled():raise Gate("flow signals disabled")
+        out={"at":iso(now()),"trading_day":None,"categories":{},"errors":{}}
+        try:
+            out["trading_day"]=flow_last_trading_day()["date"]
+            for category in FLOW_CATEGORIES:
+                try:out["categories"][category]=flow_signals(category,out["trading_day"])
+                except ProviderError as e:out["errors"][category]=str(e)
+        except ProviderError as e:out["errors"]["trading_day"]=str(e)
+        out["state"]="complete" if not out["errors"] else "partial" if out["categories"] else "error"
+        self.set("flow_signals",out)
+        self.event("flow_scan",f"{sum(len(v) for v in out['categories'].values())} market-wide signals; {out['state']}")
+        return out
+    def flow_view(self):
+        if not flow_enabled():return {"enabled":False,"state":"disabled"}
+        saved=self.get("flow_signals")
+        if not saved:return {"enabled":True,"state":"not_started"}
+        try:age=(now()-parse(saved["at"])).total_seconds()
+        except (KeyError,TypeError,ValueError):age=None
+        return {**saved,"enabled":True,"stale":age is None or age<0 or age>self.flow_ttl()}
+    def flow_summary(self):
+        v=self.flow_view()
+        return {**{k:v.get(k) for k in ("enabled","state","trading_day","at","stale")},
+                "counts":{c:len(s) for c,s in (v.get("categories") or {}).items()}}
+    def flow_context(self,ticker):
+        """Flow observations for one ticker from the latest market-wide scan, for the research dossier.
+        Absence is reported honestly; a stale scan is labelled stale, never passed off as current."""
+        v=self.flow_view()
+        if not v.get("enabled"):return {"status":"disabled"}
+        if "categories" not in v:return {"status":"not_started"}
+        matches=[s for sigs in v["categories"].values() for s in sigs if s.get("ticker")==ticker]
+        return {"status":"stale" if v.get("stale") else "available","trading_day":v.get("trading_day"),"at":v.get("at"),"signals":matches[:10]}
     def dossier(self,symbol):
         i=self.find(symbol)
         if not i:raise Gate("contract not in latest scan")
@@ -181,7 +226,7 @@ class Service(Institutional,Ledger):
             b=self.api.stock_bars(i["ticker"],iso(now()-timedelta(days=40)),iso());closes=[number(x.get("c")) for x in b if parse(x["t"]).date()<now().astimezone(ET).date()];closes=[x for x in closes if x is not None and x>0]
             technical={"completed_daily_closes":closes[-20:],"sma20":sum(closes[-20:])/20 if len(closes)>=20 else None}
         except (ProviderError,KeyError,TypeError,ValueError):technical={"status":"unavailable"}
-        evidence={"contract_observations":i,"news":n,"news_status":ns,"technical":technical}
+        evidence={"contract_observations":i,"news":n,"news_status":ns,"technical":technical,"market_flow":self.flow_context(i["ticker"])}
         roles={"SCOUT":"technical trend and price context","FLOW":"relative option volume and liquidity","ATLAS":"news, sources and uncertainty","GUARD":"spread, max loss, quote freshness and other risks"}
         try:self.ai_reserve(len(roles));ai_allowed=True
         except Gate:ai_allowed=False
@@ -305,7 +350,7 @@ class Service(Institutional,Ledger):
         providers=provider_states()
         return {"mode":self.api.mode,"kill":self.get("kill",True),"scan":self.get("scan_state","not_started"),"last_scan":self.get("last_scan"),
            "errors":self.get("scan_errors",[]),"watchlist":self.watch,"limits":self.limits,"observation_only":observation_only(),"routes":discord_routes(),"last_publish":self.get("last_publish"),"alert_environment":self.get("alert_environment"),"build_sha":os.getenv("BUILD_SHA","unknown"),"coverage":self.last_coverage(),"feeds":{"stock":getattr(self.api,"stock_feed",None),"stock_consolidated":getattr(self.api,"stock_feed",None)=="sip","options":"opra"},
-           "providers":providers,"ai_usage":self.ai_usage(),
+           "providers":providers,"ai_usage":self.ai_usage(),"market_flow":self.flow_summary(),
            "configured":{k:providers[k]["config"]=="configured" for k in ("data","broker","news","ai","discord")},
            "live_manual_enabled":not observation_only() and self.api.mode=="live" and os.getenv("ENABLE_LIVE_MANUAL")=="I_ACCEPT_LIVE_MANUAL_RISK" and os.getenv("REV004_LIVE_APPROVED")=="YES",
            "autopilot":"paper_enabled" if self.auto_enabled() else "locked", "auto_position":self.get("auto_position"),"auto_blocker":self.get("auto_blocker"),"operations":self.health()}
