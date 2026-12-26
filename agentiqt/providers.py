@@ -9,7 +9,7 @@ class ExecutionDisabled(ProviderError):
     """Raised BEFORE any network call: nothing was sent to the broker."""
 def observation_only():
     # REV004 audit P0: observation-only is the default. Only the exact word "false" unlocks broker writes.
-    return os.getenv("OBSERVATION_ONLY","true").strip().lower()!="false"
+    return os.getenv("OBSERVATION_ONLY","true").strip().lower()!="false" or route_environment()!="production"
 def execution_guard():
     if observation_only():raise ExecutionDisabled("execution_disabled_observation_only")
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -18,7 +18,7 @@ OPENER=urllib.request.build_opener(NoRedirect)
 # Discord/Cloudflare rejects requests without a User-Agent with HTTP 403
 # "error code: 1010", which looks like a dead webhook but is not. urllib does
 # not send one by default, so every outbound call carries an explicit UA.
-USER_AGENT="AgentIQT-REV004 (+https://agentiqt.com, 1.0)"
+USER_AGENT="AgentIQT-REV005 (+https://agentiqt.com, 1.0)"
 SLEEP=time.sleep
 def read_retries():
     try:v=int(os.getenv("PROVIDER_READ_RETRIES","1"))
@@ -87,6 +87,9 @@ def provider_states():
         entry(name,"configured" if not missing else "missing" if len(missing)==len(keys) else "partial",missing)
     routes=discord_routes();states={r["state"] for r in routes.values()}
     entry("discord","configured" if states=={"configured"} else "missing" if states=={"missing"} else "partial",sorted({r["source"] for r in routes.values() if r["state"]!="configured"}))
+    for route,r in routes.items():
+        config="configured" if r["state"]=="configured" and not r["environment_overlap"] else "missing" if r["state"]=="missing" else "partial"
+        entry("discord_"+route,config,[] if config=="configured" else [r["source"]])
     return out
 def secrets(prefix):
     a,b=os.getenv(prefix+"_KEY",""),os.getenv(prefix+"_SECRET","")
@@ -228,13 +231,30 @@ def _analysis(role,evidence):
 # One Discord webhook per purpose (REV004 audit P0-3). A dedicated variable wins; the shared legacy
 # DISCORD_WEBHOOK_URL is only the fallback, and the status page says which one a route resolved to.
 DISCORD_ROUTES={"flow":"DISCORD_WEBHOOK_URL_FLOW","advisory":"DISCORD_WEBHOOK_URL_ADVISORY"}
+def _parse_discord_url(raw):
+    try:
+        u=urllib.parse.urlsplit(raw);parts=u.path.split("/")
+        ok=u.scheme=="https" and u.netloc=="discord.com" and u.path.startswith("/api/webhooks/") and not u.query and not u.fragment and len(parts)==5 and parts[3] and parts[4]
+        return u if ok else None
+    except ValueError:return None
+DISCORD_TEST_ROUTES={"flow":"DISCORD_WEBHOOK_URL_FLOW_TEST","advisory":"DISCORD_WEBHOOK_URL_ADVISORY_TEST"}
 def _discord_url(route):
     dedicated=DISCORD_ROUTES[route]
-    name=dedicated if os.environ.get(dedicated) else "DISCORD_WEBHOOK_URL"
-    raw=os.environ.get(name,"");u=urllib.parse.urlsplit(raw)
-    parts=u.path.split("/")
-    ok=u.scheme=="https" and u.netloc=="discord.com" and u.path.startswith("/api/webhooks/") and not u.query and not u.fragment and len(parts)==5 and parts[3] and parts[4]
-    return name,raw,(u if ok else None)
+    # Test is never a prefix on a production URL: it requires its own explicit webhook.
+    if route_environment()=="test":
+        name=DISCORD_TEST_ROUTES[route]
+    else:name=dedicated if os.environ.get(dedicated) else "DISCORD_WEBHOOK_URL"
+    raw=os.environ.get(name,"");u=_parse_discord_url(raw)
+    return name,raw,u
+def _webhook_id(raw):
+    u=_parse_discord_url(raw)
+    return u.path.split("/")[3] if u else None
+def discord_environment_overlap(route):
+    """Block reuse of any production webhook ID in test or vice versa, even with different tokens."""
+    _,_,u=_discord_url(route)
+    if not u:return False
+    other=("DISCORD_WEBHOOK_URL",*DISCORD_ROUTES.values()) if route_environment()=="test" else tuple(DISCORD_TEST_ROUTES.values())
+    return u.path.split("/")[3] in {_webhook_id(os.getenv(name,"")) for name in other}
 def route_environment():
     v=os.getenv("ALERT_ROUTE_ENVIRONMENT","production").strip().lower()
     return v if v in {"test","production"} else "invalid"
@@ -245,16 +265,21 @@ def discord_routes():
         name,raw,u=_discord_url(route)
         out[route]={"route":"discord:"+route,"state":"missing" if not raw else "configured" if u else "invalid","source":name,
                     "dedicated":name!="DISCORD_WEBHOOK_URL","fingerprint":hashlib.sha256(u.path.split("/")[3].encode()).hexdigest()[:10] if u else None,
-                    "environment":route_environment()}
+                    "environment":route_environment(),"environment_overlap":discord_environment_overlap(route)}
     prints=[r["fingerprint"] for r in out.values() if r["fingerprint"]]
     shared=len(prints)==2 and prints[0]==prints[1]
     for r in out.values():r["shared_with_other_route"]=shared
     return out
-def discord(message,route="flow"):return observed("discord",lambda:_discord(message,route))
+def discord(message,route="flow"):return observed("discord",lambda:observed("discord_"+route,lambda:_discord(message,route)))
 def _discord(message,route):
-    name,raw,u=_discord_url(route)
-    if not u:raise ProviderError("discord_not_configured_or_invalid")
     env=route_environment()
     if env=="invalid":raise ProviderError("discord_route_environment_invalid")
+    name,raw,u=_discord_url(route)
+    if not u:raise ProviderError("discord_not_configured_or_invalid")
+    if discord_environment_overlap(route):raise ProviderError("discord_test_production_overlap")
+    # Independent strategy channels are mandatory when BOTH are enabled. A production legacy webhook
+    # remains valid for a single existing flow route so current users do not silently lose it.
+    both=os.getenv("DISCORD_ENABLED","false").lower()=="true" and os.getenv("DISCORD_ADVISORY_ENABLED","false").lower()=="true" and os.getenv("ADVISORY_DELIVERY_ENABLED","false").lower()=="true"
+    if both and discord_routes()[route]["shared_with_other_route"]:raise ProviderError("discord_shared_enabled_routes")
     if env=="test":message="[TEST] "+message
     return request("https://discord.com",u.path,{"wait":"true"},body={"content":message[:1900],"allowed_mentions":{"parse":[]}},method="POST")

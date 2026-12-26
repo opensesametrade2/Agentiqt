@@ -2,7 +2,7 @@
 import os,json,re
 from datetime import timedelta
 from .core import now, iso, parse, number, rth, ET
-from .providers import ProviderError
+from .providers import ProviderError, route_environment
 from .strategy import completed_bars,cross_signals,backtest
 from .operations import CHANNELS,relay,event_id
 from .ledger import failure
@@ -17,7 +17,7 @@ class Institutional:
             CREATE TABLE IF NOT EXISTS outbox(event_id TEXT NOT NULL,channel TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,at TEXT NOT NULL,PRIMARY KEY(event_id,channel));
             CREATE TABLE IF NOT EXISTS broker_reconciliation(ticket_id TEXT PRIMARY KEY,data TEXT NOT NULL,at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS broker_order_history(id INTEGER PRIMARY KEY,ticket_id TEXT NOT NULL,data TEXT NOT NULL,at TEXT NOT NULL);
-            PRAGMA user_version=4;
+            -- Schema marker is set by Service only after the environment is validated.
             """)
             have={r[1] for r in c.execute("PRAGMA table_info(outbox)")}
             for name,kind in OUTBOX_COLUMNS:
@@ -57,7 +57,7 @@ class Institutional:
         heartbeat=self.get("scan_heartbeat")
         if heartbeat:age=max(0,(now()-parse(heartbeat)).total_seconds())
         interval=max(60,int(os.getenv("SCAN_INTERVAL_SECONDS","90")))
-        return {"revision":"REV004","scan_enabled":scan_enabled,"scan_heartbeat":heartbeat,"scan_heartbeat_age_seconds":age,
+        return {"revision":"REV005","build_sha":os.getenv("BUILD_SHA","unknown"),"scan_enabled":scan_enabled,"scan_heartbeat":heartbeat,"scan_heartbeat_age_seconds":age,
             "scan_loop_stale":scan_enabled and (age is None or age>max(3*interval,600)),
             "auto_heartbeat":self.get("auto_heartbeat"),"recovery_mode":self.get("recovery_mode",True),
             "last_scan":self.get("last_scan"),"scan_state":self.get("scan_state","not_started"),"scanner":self.scanner_state(),
@@ -233,12 +233,22 @@ class Institutional:
                 expired+=c.execute("UPDATE outbox SET state='expired',at=?,resolved_at=?,failure_category=? WHERE event_id=? AND channel=? AND state='pending'",(iso(t),iso(t),why,eid,ch)).rowcount
         return expired
     def deliver_advisories(self):
+        if self.get("alert_environment")!=route_environment():return {"state":"environment_mismatch","sent":0}
         self.outbox_backfill();self.outbox_expire()
         if not self.delivery_authorised():return {"state":"not_authorised","sent":0}
-        with self.conn() as c:rows=c.execute("SELECT o.event_id,o.channel,e.data FROM outbox o JOIN advisory_events e ON e.id=o.event_id WHERE o.state='pending' ORDER BY o.at LIMIT ?",(self.advisory_batch(),)).fetchall()
+        # After a route change, disabled rows stay pending until expiry. They must
+        # never occupy the limited batch intended for currently enabled channels.
+        enabled=tuple(ch for ch in CHANNELS if self.channel_enabled(ch))
+        if not enabled:return {"state":"idle","sent":0}
+        marks=",".join("?" for _ in enabled)
+        with self.conn() as c:
+            rows=c.execute(f"""SELECT o.event_id,o.channel,e.data FROM outbox o
+                               JOIN advisory_events e ON e.id=o.event_id
+                               WHERE o.state='pending' AND o.channel IN ({marks})
+                               ORDER BY o.at,o.rowid LIMIT ?""",(*enabled,self.advisory_batch())).fetchall()
         if not rows:return {"state":"idle","sent":0}
         if not rth(self.api.clock(),now()):return {"state":"outside_session","sent":0}
-        sent=0
+        sent=attempted=unknown=0
         for eid,ch,raw in rows:
             if not rth(self.api.clock(),now()):break
             if not self.channel_enabled(ch):continue
@@ -247,6 +257,7 @@ class Institutional:
                 if (now()-parse(e["observed_at"])).total_seconds()>self.advisory_ttl():
                     c.execute("UPDATE outbox SET state='expired',at=?,resolved_at=?,failure_category='ttl_expired' WHERE event_id=? AND channel=? AND state='pending'",(iso(),iso(),eid,ch));continue
                 if c.execute("UPDATE outbox SET state='sending',at=? WHERE event_id=? AND channel=? AND state='pending'",(iso(),eid,ch)).rowcount!=1:continue
+            attempted+=1
             receipt=None;category=None;status=None
             # One attempt. Anything short of a matching receipt is delivery_unknown and is NOT retried:
             # the receiver may have accepted it, and only receiver-side dedupe plus an operator can tell.
@@ -255,9 +266,10 @@ class Institutional:
             except (ValueError,TypeError,KeyError):state="delivery_unknown";category="invalid_receiver_response"
             with self.conn() as c:c.execute("UPDATE outbox SET state=?,receipt=?,at=?,resolved_at=?,failure_category=?,http_status=?,device_receipt=? WHERE event_id=? AND channel=?",
                                             (state,None if receipt is None else str(receipt),iso(),iso(),category,status,getattr(receipt,"device",None),eid,ch))
-            sent+=1
+            if state=="delivered":sent+=1
+            else:unknown+=1
             self.event("advisory_delivery",f"{eid[:12]} {ch} {state}"+(" "+category if category else ""))
-        return {"state":"delivered_batch","sent":sent}
+        return {"state":"processed_batch","sent":sent,"delivered":sent,"attempted":attempted,"unknown":unknown}
     def outbox_counts(self):
         counts={ch:{} for ch in CHANNELS}
         with self.conn() as c:

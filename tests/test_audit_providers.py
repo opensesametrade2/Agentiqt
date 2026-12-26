@@ -102,7 +102,7 @@ class States(Wire):
     def test_missing_partial_configured(self):
         st=providers.provider_states()
         self.assertEqual({v["state"] for v in st.values()},{"missing"})
-        self.assertEqual(set(st),{"data","broker","news","ai","android","alerthubpro","orderiqt","ibkr","discord"})
+        self.assertEqual(set(st),{"data","broker","news","ai","android","alerthubpro","orderiqt","ibkr","discord","discord_flow","discord_advisory"})
         with patch.dict(os.environ,{"ALPACA_DATA_KEY":"k","OPENAI_API_KEY":"sk-fixture","ALPACA_BROKER_KEY":"k","ALPACA_BROKER_SECRET":"s","FMP_API_KEY":"f"}):
             st=providers.provider_states()
         self.assertEqual((st["data"]["state"],st["data"]["missing"]),("partial",["ALPACA_DATA_SECRET"]))

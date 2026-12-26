@@ -49,7 +49,7 @@ class Routes(unittest.TestCase):
             with self.assertRaises(ProviderError):providers.discord("x")
         self.assertEqual(self.sent,[])
     def test_test_environment_is_labelled_and_invalid_environment_refuses(self):
-        with patch.dict(os.environ,{"ALERT_ROUTE_ENVIRONMENT":"test"}):
+        with patch.dict(os.environ,{"ALERT_ROUTE_ENVIRONMENT":"test","DISCORD_WEBHOOK_URL_FLOW_TEST":FLOW}):
             providers.discord("hello");self.assertEqual(providers.discord_routes()["flow"]["environment"],"test")
         self.assertEqual(self.sent[-1][1],"[TEST] hello")
         providers.discord("hello");self.assertEqual(self.sent[-1][1],"hello")

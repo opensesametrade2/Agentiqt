@@ -1,11 +1,11 @@
 name: ci
 
-# REV004 CI. Runs the test suite plus a wiring gate on every push and pull
+# REV005 CI. Runs the test suite plus a wiring gate on every push and pull
 # request, so "tests pass" is verifiable on GitHub instead of only in a report.
 
 on:
   push:
-    branches: [main, live, "rev004*"]
+    branches: [main, live, "rev004*", "rev005*"]
     tags: ["live-agentiqt-*"]
   pull_request:
     branches: [main]
