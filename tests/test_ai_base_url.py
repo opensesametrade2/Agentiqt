@@ -95,7 +95,7 @@ class AiBaseUrlTest(unittest.TestCase):
         self.assertGreaterEqual(seen["body"]["max_tokens"], 1000)
 
     def test_truncated_chat_answer_is_rejected(self):
-        """finish_reason=length means the analysis was cut off: not usable."""
+        """finish_reason=length with partial text is cut off: fail closed, named."""
         with patch.dict("os.environ", {
             "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
             "OPENAI_BASE_URL": "https://api.deepseek.com",
@@ -106,7 +106,113 @@ class AiBaseUrlTest(unittest.TestCase):
             with patch.object(providers, "request", fake):
                 with self.assertRaises(providers.ProviderError) as cm:
                     providers._analysis("flow", self._evidence())
-        self.assertIn("incomplete", str(cm.exception))
+        self.assertEqual(str(cm.exception), "ai_response_truncated")
+
+    def test_reasoning_only_exhaustion_is_named(self):
+        """deepseek-flash can burn the whole budget on hidden reasoning and return
+        content="" + finish_reason=length (seen live 26 Dec 2026, all 1200 tokens
+        were reasoning tokens). That failure must be distinguishable from a mere
+        truncation so the ledger/UI can tell them apart."""
+        with patch.dict("os.environ", {
+            "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
+            "OPENAI_BASE_URL": "https://api.deepseek.com",
+        }, clear=False):
+            def fake(*a, **kw):
+                return {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+
+            with patch.object(providers, "request", fake):
+                with self.assertRaises(providers.ProviderError) as cm:
+                    providers._analysis("flow", self._evidence())
+        self.assertEqual(str(cm.exception), "ai_response_empty_reasoning_only")
+
+    def test_extra_body_is_merged_into_the_request(self):
+        """OPENAI_EXTRA_BODY adds provider knobs (e.g. DeepSeek thinking off)."""
+        with patch.dict("os.environ", {
+            "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
+            "OPENAI_BASE_URL": "https://api.deepseek.com",
+            "OPENAI_EXTRA_BODY": '{"thinking":{"type":"disabled"}}',
+        }, clear=False):
+            seen = {}
+
+            def fake(base, path, params=None, headers=None, body=None, method=None, timeout=20):
+                seen["body"] = body
+                return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+            with patch.object(providers, "request", fake):
+                providers._analysis("flow", self._evidence())
+
+        self.assertEqual(seen["body"]["thinking"], {"type": "disabled"})
+        # The merge must never replace the fixed request fields.
+        self.assertEqual(seen["body"]["model"], "deepseek-flash")
+        self.assertEqual(seen["body"]["messages"][0]["role"], "system")
+
+    def test_extra_body_cannot_override_fixed_fields(self):
+        with patch.dict("os.environ", {
+            "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
+            "OPENAI_BASE_URL": "https://api.deepseek.com",
+            "OPENAI_EXTRA_BODY": '{"model":"evil","max_tokens":1}',
+        }, clear=False):
+            seen = {}
+
+            def fake(base, path, params=None, headers=None, body=None, method=None, timeout=20):
+                seen["body"] = body
+                return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+            with patch.object(providers, "request", fake):
+                providers._analysis("flow", self._evidence())
+
+        self.assertEqual(seen["body"]["model"], "deepseek-flash")
+        self.assertEqual(seen["body"]["max_tokens"], providers.ai_max_tokens())
+
+    def test_invalid_extra_body_is_ignored(self):
+        for raw in ("{not json", '["a","list"]', '"just a string"'):
+            with patch.dict("os.environ", {
+                "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
+                "OPENAI_BASE_URL": "https://api.deepseek.com",
+                "OPENAI_EXTRA_BODY": raw,
+            }, clear=False):
+                def fake(base, path, params=None, headers=None, body=None, method=None, timeout=20):
+                    self.assertNotIn("thinking", body)
+                    return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+                with patch.object(providers, "request", fake):
+                    out = providers._analysis("flow", self._evidence())
+            self.assertEqual(out, "ok")
+
+    def test_max_tokens_env_default_and_clamp(self):
+        import os
+        cases = [
+            (None, 4000),       # unset -> default
+            ("8000", 8000),     # sane value respected
+            ("8", 4000),        # below clamp -> default (8 reproduced the empty answer)
+            ("999999", 4000),   # absurd -> default
+            ("abc", 4000),      # junk -> default
+        ]
+        for raw, want in cases:
+            with patch.dict("os.environ", {}, clear=False):
+                if raw is None:
+                    os.environ.pop("AI_MAX_TOKENS", None)
+                else:
+                    os.environ["AI_MAX_TOKENS"] = raw
+                self.assertEqual(providers.ai_max_tokens(), want, msg=f"AI_MAX_TOKENS={raw!r}")
+            os.environ.pop("AI_MAX_TOKENS", None)
+
+    def test_max_tokens_env_reaches_the_request(self):
+        with patch.dict("os.environ", {
+            "OPENAI_API_KEY": "k", "OPENAI_MODEL": "deepseek-flash",
+            "OPENAI_BASE_URL": "https://api.deepseek.com",
+            "AI_MAX_TOKENS": "6000",
+        }, clear=False):
+            seen = {}
+
+            def fake(base, path, params=None, headers=None, body=None, method=None, timeout=20):
+                seen["body"] = body
+                return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+            with patch.object(providers, "request", fake):
+                providers._analysis("flow", self._evidence())
+
+        self.assertEqual(seen["body"]["max_tokens"], 6000)
 
     def test_empty_chat_answer_is_rejected(self):
         """An empty content string must not pass as an analysis."""

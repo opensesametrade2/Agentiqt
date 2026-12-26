@@ -1,5 +1,6 @@
 """Server-side adapters. Fixed API origins, no secrets in logs, no auto retry of writes."""
-import hashlib, json, os, re, threading, time, urllib.request, urllib.parse, urllib.error
+import hashlib, json, logging, os, re, threading, time, urllib.request, urllib.parse, urllib.error
+log=logging.getLogger("agentiqt.providers")
 from datetime import datetime, timedelta, timezone
 class ProviderError(RuntimeError): pass
 def _failed(message,http_status=None,kind=None):
@@ -250,6 +251,22 @@ def ai_base():return (os.getenv("OPENAI_BASE_URL") or AI_BASE_DEFAULT).rstrip("/
 def ai_uses_responses_api():
     # Only OpenAI's own host is known to implement /v1/responses.
     return "api.openai.com" in ai_base()
+AI_MAX_TOKENS_DEFAULT=4000
+def ai_max_tokens():
+    try:v=int(os.getenv("AI_MAX_TOKENS",str(AI_MAX_TOKENS_DEFAULT)))
+    except ValueError:return AI_MAX_TOKENS_DEFAULT
+    return v if 256<=v<=32000 else AI_MAX_TOKENS_DEFAULT
+def ai_extra_body():
+    """Provider-specific request fields, e.g. {"thinking":{"type":"disabled"}} for DeepSeek
+    reasoning models that would otherwise spend the whole token budget on hidden reasoning."""
+    raw=os.getenv("OPENAI_EXTRA_BODY","").strip()
+    if not raw:return {}
+    try:
+        v=json.loads(raw)
+        if isinstance(v,dict):return v
+        log.warning("OPENAI_EXTRA_BODY ignored: not a JSON object")
+    except ValueError:log.warning("OPENAI_EXTRA_BODY ignored: invalid JSON")
+    return {}
 def analysis(role,evidence):return observed("ai",lambda:_analysis(role,evidence))
 def _analysis(role,evidence):
     key,model=os.getenv("OPENAI_API_KEY"),os.getenv("OPENAI_MODEL")
@@ -270,16 +287,26 @@ def _analysis(role,evidence):
     else:
         # Chat Completions. max_tokens must cover reasoning models that spend the
         # budget on hidden reasoning tokens before emitting any visible text:
-        # at 8 tokens deepseek-flash returned an empty string with 7 reasoning tokens.
-        r=request(base,"/v1/chat/completions",headers=auth,body={"model":model,"messages":[
+        # with real evidence deepseek-flash burned all 1200 tokens on reasoning and
+        # returned content="" + finish_reason=length, so the budget is configurable
+        # (AI_MAX_TOKENS) and OPENAI_EXTRA_BODY can turn provider thinking off.
+        body={"model":model,"messages":[
             {"role":"system","content":prompt},{"role":"user","content":payload}],
-            "max_tokens":1200},timeout=45)
+            "max_tokens":ai_max_tokens()}
+        extra=ai_extra_body()
+        # Fixed fields win: extra body may add provider knobs, never replace the request.
+        body={**extra,**body}
+        r=request(base,"/v1/chat/completions",headers=auth,body=body,timeout=45)
         try:
             choices=r.get("choices") or []
             texts=[c["message"]["content"] for c in choices
                    if isinstance(c.get("message"),dict) and isinstance(c["message"].get("content"),str) and c["message"]["content"].strip()]
-            # A truncated answer is not a usable analysis.
+            # A truncated answer is not a usable analysis; fail closed either way,
+            # but name the failure so the ledger can tell a cut-off answer from a
+            # reasoning model that produced no visible text at all.
             complete=bool(choices) and choices[0].get("finish_reason") in (None,"stop","end_turn")
+            if choices and choices[0].get("finish_reason")=="length":
+                raise ProviderError("ai_response_truncated" if texts else "ai_response_empty_reasoning_only")
         except (AttributeError,TypeError,KeyError):raise ProviderError("ai_response_invalid") from None
     if not complete or not texts:raise ProviderError("ai_response_incomplete")
     return "\n".join(texts)
