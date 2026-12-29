@@ -87,3 +87,19 @@ class Advisory(unittest.TestCase):
         t=et(2026,12,9,22,0);self.assertEqual(self.window(t,clock(t,False,THU_OPEN),["2026-12-09"],"0"),(False,0))
         t=et(2026,12,9,10,0);self.assertEqual(self.window(t,clock(t,True,THU_OPEN),["2026-12-09"],"0"),(True,0))
 if __name__=="__main__":unittest.main()
+
+# --- wired: the production scan cycle (Service.scan, started by app.py's supervised loop) -------
+from test_scan_cycles import CycleFixture
+class ScanCycleWindow(CycleFixture):
+    WATCH="AAPL"
+    def state_at(self,t,is_open,nxt,flag="1"):
+        self.clock.t=t
+        self.api.clock=lambda:{"is_open":is_open,"timestamp":iso(t),"next_open":iso(nxt),"next_close":iso(nxt)}
+        with patch.dict(os.environ,{"MARKET_24H":flag}):
+            s=self.service();s.scan();return s.get("scan_state")
+    def test_premarket_cycle_runs_and_overnight_cycle_does_not(self):
+        self.assertNotEqual(self.state_at(et(2026,12,9,8,0),False,WED_OPEN),"outside_session")
+        self.assertEqual(self.state_at(et(2026,12,9,7,0),False,WED_OPEN),"outside_session")
+        self.assertEqual(self.state_at(et(2026,12,25,8,0),False,et(2026,12,28,9,30)),"outside_session")
+    def test_kill_switch_keeps_premarket_cycle_closed(self):
+        self.assertEqual(self.state_at(et(2026,12,9,8,0),False,WED_OPEN,"0"),"outside_session")
