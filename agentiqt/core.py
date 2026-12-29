@@ -26,6 +26,44 @@ def rth(clock,t):
     except (KeyError,ValueError,TypeError): return False
     local=t.astimezone(ET)
     return clock.get("is_open") is True and -2<=clock_age<=30 and local.weekday()<5 and (9,30)<=(local.hour,local.minute)<(15,0)
+# --- MARKET_24H -----------------------------------------------------------------------------
+# One definition of the two US sessions (verified on Alpaca data 17-29 Dec 2026):
+#   options: 07:30-16:00 ET on a trading date (first OPRA print 12:30:0x UTC, none after 21:15 UTC)
+#   stocks : 21:00 ET of the previous calendar day -> 20:00 ET of the trading date (SIP bars in
+#            every hour except 20:00-21:00 ET; week opens Sunday 21:00 ET, closes Friday 20:00 ET)
+# The broker clock still reports is_open only 09:30-16:00 ET, so everything outside that is
+# attested by clock.next_open (the next trading date) - a holiday never has next_open "today".
+# rth() above is unchanged and still gates order entry. MARKET_24H=0 makes both sessions == rth().
+import os as _os
+OPTIONS_OPEN=(7,30); ENTRY_CUTOFF=(15,0)   # 15:00 ET new-entry cutoff is a strategy rule, unchanged
+STOCK_OPEN_HOUR=21; STOCK_CLOSE_HOUR=20
+def market_24h(): return _os.getenv("MARKET_24H","1").strip().lower() not in ("0","false","off","no")
+def _clock_fresh(clock,t):
+    try: return -2<=(t-parse(clock["timestamp"])).total_seconds()<=30
+    except (KeyError,ValueError,TypeError,AttributeError): return False
+def _next_open(clock):
+    try: return parse(clock["next_open"]).astimezone(ET)
+    except (KeyError,ValueError,TypeError,AttributeError): return None
+def options_session(clock,t):
+    """Scan / option-alert window: 07:30 ET -> the 15:00 ET entry cutoff, trading dates only."""
+    if not market_24h(): return rth(clock,t)
+    if not _clock_fresh(clock,t): return False
+    local=t.astimezone(ET)
+    if local.weekday()>=5 or not OPTIONS_OPEN<=(local.hour,local.minute)<ENTRY_CUTOFF: return False
+    if clock.get("is_open") is True: return True
+    nxt=_next_open(clock)
+    return nxt is not None and nxt.date()==local.date() and local<nxt
+def stock_session(clock,t,last_session=None):
+    """Stock window, 23x5. `last_session` (ISO date of the last completed regular session, from the
+    broker calendar) attests the 16:00-20:00 ET tail; without it that tail stays closed."""
+    if not market_24h(): return rth(clock,t)
+    if not _clock_fresh(clock,t): return False
+    if clock.get("is_open") is True: return True
+    local=t.astimezone(ET); nxt=_next_open(clock)
+    if nxt is not None and local<nxt:
+        start=(nxt-timedelta(days=1)).replace(hour=STOCK_OPEN_HOUR,minute=0,second=0,microsecond=0)
+        if local>=start: return True
+    return last_session is not None and str(last_session)==local.date().isoformat() and local.hour<STOCK_CLOSE_HOUR
 def contract_parts(s):
     m=re.fullmatch(r"([A-Z]{1,6})(\d{6})([CP])(\d{8})",s)
     if not m: raise ValueError("nonstandard contract symbol")

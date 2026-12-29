@@ -1,7 +1,7 @@
 """REV004 operational extensions. Extends existing Service, no new live execution channel."""
 import os,json,re
 from datetime import timedelta
-from .core import now, iso, parse, number, rth, ET
+from .core import now, iso, parse, number, rth, stock_session, market_24h, ET
 from .providers import ProviderError, route_environment
 from .strategy import completed_bars,cross_signals,backtest
 from .operations import CHANNELS,relay,event_id
@@ -153,10 +153,21 @@ class Institutional:
             self.set("advisory_status",{"state":"error","errors":[{"symbol":"*","reason":"exchange_calendar_unavailable"}],"at":iso()})
             raise Gate("exchange calendar unavailable")
         return dates[-1]
+    def advisory_window(self):
+        """Advisories are daily STOCK signals: publish/deliver inside the stock session (23x5).
+        MARKET_24H=0 -> the old rth() window, with no extra provider call."""
+        clock=self.api.clock();t=now()
+        if not market_24h():return rth(clock,t)
+        if stock_session(clock,t):return True
+        if clock.get("is_open") is True or getattr(self.api,"calendar",None) is None:return False
+        today=t.astimezone(ET).date()
+        try:done=any(str(r["date"])==str(today) for r in self.api.calendar(str(today),str(today)))
+        except (ProviderError,KeyError,TypeError):return False
+        return stock_session(clock,t,str(today) if done else None)
     def scan_advisory(self):
         """Only most recently completed session signals; one event per strategy/symbol/bar/side."""
         from .service import Gate
-        if not rth(self.api.clock(),now()):raise Gate("advisory publish window closed")
+        if not self.advisory_window():raise Gate("advisory publish window closed")
         # strategy scan deliberately separate from the existing options scan; no mixed results.
         period=int(os.getenv("ADVISORY_SMA_PERIOD","20"))
         if not 2<=period<=50:raise Gate("invalid advisory period")
@@ -247,10 +258,10 @@ class Institutional:
                                WHERE o.state='pending' AND o.channel IN ({marks})
                                ORDER BY o.at,o.rowid LIMIT ?""",(*enabled,self.advisory_batch())).fetchall()
         if not rows:return {"state":"idle","sent":0}
-        if not rth(self.api.clock(),now()):return {"state":"outside_session","sent":0}
+        if not self.advisory_window():return {"state":"outside_session","sent":0}
         sent=attempted=unknown=0
         for eid,ch,raw in rows:
-            if not rth(self.api.clock(),now()):break
+            if not self.advisory_window():break
             if not self.channel_enabled(ch):continue
             e=json.loads(raw)
             with self.conn() as c:

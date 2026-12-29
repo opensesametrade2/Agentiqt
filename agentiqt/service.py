@@ -85,7 +85,7 @@ class Service(Institutional,Ledger):
             watch=tuple(self.watch);limits=dict(self.limits);version=config_version(watch,limits)
             targets,coverage=self.scan_targets(watch,version)
             cycle=self.cycle_begin(len(targets),coverage)
-            if not rth(self.api.clock(),now()):
+            if not options_session(self.api.clock(),now()):
                 # Errors shown in status always belong to the latest cycle; older ones stay in scan_cycles.
                 self.set("scan_errors",[]);self.set("scan_state","outside_session");self.cycle_end(cycle,"outside_session");self.set("last_publish",self.publish_summary(cycle.id,"outside_session"));return
             results=[];errors=[];attempted=[];budget=coverage["budget_seconds"];over_budget=False
@@ -390,7 +390,7 @@ class Service(Institutional,Ledger):
         finally:self.set("last_publish",summary)
     @staticmethod
     def flow_window(clock,t):
-        if not rth(clock,t):return False
+        if not options_session(clock,t):return False
         if "next_close" not in clock:return True
         try:return t<parse(clock["next_close"])
         except (TypeError,ValueError,OverflowError):return False
