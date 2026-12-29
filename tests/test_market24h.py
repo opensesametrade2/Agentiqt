@@ -18,7 +18,7 @@ WED_OPEN=et(2026,12,9,9,30); THU_OPEN=et(2026,12,10,9,30); MON_OPEN=et(2026,12,1
 
 class Sessions(unittest.TestCase):
     def setUp(self):
-        p=patch.dict(os.environ,{"MARKET_24H":"1"});p.start();self.addCleanup(p.stop)
+        p=patch.dict(os.environ,{"AGENTIQT_MARKET_24H":"1"});p.start();self.addCleanup(p.stop)
     def test_options_session_edges(self):
         for h,mi,is_open,nxt,want in ((7,29,False,WED_OPEN,False),(7,30,False,WED_OPEN,True),(9,29,False,WED_OPEN,True),
                                       (9,30,True,THU_OPEN,True),(14,59,True,THU_OPEN,True),(15,0,True,THU_OPEN,False),(16,30,False,THU_OPEN,False)):
@@ -53,11 +53,17 @@ class Sessions(unittest.TestCase):
     def test_post_market_needs_calendar_attestation(self):
         t=et(2026,12,9,17,0);self.assertFalse(stock_session(clock(t,False,THU_OPEN),t))
     def test_kill_switch_is_rth_exactly(self):
-        with patch.dict(os.environ,{"MARKET_24H":"0"}):
+        with patch.dict(os.environ,{"AGENTIQT_MARKET_24H":"0"}):
             for h,mi,is_open in ((7,30,False),(9,29,False),(9,30,True),(14,59,True),(15,0,True),(22,0,False)):
                 t=et(2026,12,9,h,mi);c=clock(t,is_open,THU_OPEN if is_open else WED_OPEN)
                 self.assertEqual(options_session(c,t),rth(c,t));self.assertEqual(stock_session(c,t,"2026-12-09"),rth(c,t))
             t=et(2026,12,9,8,0);self.assertFalse(options_session(clock(t,False,WED_OPEN),t))
+    def test_flag_is_on_only_for_literal_1(self):
+        t=et(2026,12,9,8,0);c=clock(t,False,WED_OPEN)
+        for v in ("","0","true","on","yes"):
+            with patch.dict(os.environ,{"AGENTIQT_MARKET_24H":v}):self.assertFalse(options_session(c,t),v)
+        with patch.dict(os.environ):
+            os.environ.pop("AGENTIQT_MARKET_24H",None);self.assertFalse(options_session(c,t));self.assertFalse(stock_session(c,t))
     def test_order_entry_gate_is_still_rth(self):
         """Broker order entry must not widen with the scan window."""
         import inspect
@@ -76,7 +82,7 @@ class Advisory(unittest.TestCase):
         def calendar(self,a,b):self.calls+=1;return [{"date":d} for d in self.days if a<=d<=b]
     def window(self,t,c,days,flag="1"):
         obj=Institutional.__new__(Institutional);obj.api=self.Api(c,days)
-        with patch.dict(os.environ,{"MARKET_24H":flag}),patch("agentiqt.institutional.now",lambda:t):
+        with patch.dict(os.environ,{"AGENTIQT_MARKET_24H":flag}),patch("agentiqt.institutional.now",lambda:t):
             return obj.advisory_window(),obj.api.calls
     def test_advisory_window_is_the_stock_session(self):
         t=et(2026,12,9,22,0);self.assertEqual(self.window(t,clock(t,False,THU_OPEN),["2026-12-09"]),(True,0))
@@ -95,7 +101,7 @@ class ScanCycleWindow(CycleFixture):
     def state_at(self,t,is_open,nxt,flag="1"):
         self.clock.t=t
         self.api.clock=lambda:{"is_open":is_open,"timestamp":iso(t),"next_open":iso(nxt),"next_close":iso(nxt)}
-        with patch.dict(os.environ,{"MARKET_24H":flag}):
+        with patch.dict(os.environ,{"AGENTIQT_MARKET_24H":flag}):
             s=self.service();s.scan();return s.get("scan_state")
     def test_premarket_cycle_runs_and_overnight_cycle_does_not(self):
         self.assertNotEqual(self.state_at(et(2026,12,9,8,0),False,WED_OPEN),"outside_session")

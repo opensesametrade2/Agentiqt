@@ -33,11 +33,11 @@ def rth(clock,t):
 #            every hour except 20:00-21:00 ET; week opens Sunday 21:00 ET, closes Friday 20:00 ET)
 # The broker clock still reports is_open only 09:30-16:00 ET, so everything outside that is
 # attested by clock.next_open (the next trading date) - a holiday never has next_open "today".
-# rth() above is unchanged and still gates order entry. MARKET_24H=0 makes both sessions == rth().
+# rth() above is unchanged and still gates order entry. AGENTIQT_MARKET_24H unset (or anything but 1) makes both sessions == rth().
 import os as _os
 OPTIONS_OPEN=(7,30); ENTRY_CUTOFF=(15,0)   # 15:00 ET new-entry cutoff is a strategy rule, unchanged
 STOCK_OPEN_HOUR=21; STOCK_CLOSE_HOUR=20
-def market_24h(): return _os.getenv("MARKET_24H","1").strip().lower() not in ("0","false","off","no")
+def market_24h(): return _os.getenv("AGENTIQT_MARKET_24H")=="1"   # literal 1 = ON, anything else = the old rth() window
 def _clock_fresh(clock,t):
     try: return -2<=(t-parse(clock["timestamp"])).total_seconds()<=30
     except (KeyError,ValueError,TypeError,AttributeError): return False

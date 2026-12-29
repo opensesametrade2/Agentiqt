@@ -155,7 +155,7 @@ class Institutional:
         return dates[-1]
     def advisory_window(self):
         """Advisories are daily STOCK signals: publish/deliver inside the stock session (23x5).
-        MARKET_24H=0 -> the old rth() window, with no extra provider call."""
+        AGENTIQT_MARKET_24H off -> the old rth() window, with no extra provider call."""
         clock=self.api.clock();t=now()
         if not market_24h():return rth(clock,t)
         if stock_session(clock,t):return True
